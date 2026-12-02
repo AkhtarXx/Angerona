@@ -1,0 +1,509 @@
+"""Compiler, architecture, ABI, and optimization auto-matcher for reconstruction.
+
+Structural binary diffing (Google BinDiff and Angerona Native StructDiff) is
+sensitive to toolchain drift: compiling exact original source with the wrong
+compiler (GCC vs Clang), wrong optimization level (-O0 vs -O2), or wrong
+architecture/hardening flags produces visibly different CFGs and instruction
+streams.
+
+This module inspects the target binary to infer its toolchain profile and
+generates ranked, host-available compiler build candidates so reconstruction
+verification compiles with the closest matching toolchain and optimization level.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from ..subprocess_observability import observed_run
+from .compiler_personality import CompilerPersonalityDetector
+
+
+_ELF_MACHINES = {
+    3: "i386",
+    40: "arm",
+    62: "x86_64",
+    183: "aarch64",
+    243: "riscv64",
+}
+
+_GCC_COMMENT_RE = re.compile(rb"GCC:\s*\([^)]*\)\s*([0-9][0-9.\-+a-zA-Z~]*)")
+_CLANG_COMMENT_RE = re.compile(rb"(?:clang|LLVM)\s+version\s+([0-9][0-9.\-+a-zA-Z~]*)", re.I)
+_RUSTC_COMMENT_RE = re.compile(rb"rustc\s+version\s+([0-9][0-9.\-+a-zA-Z~]*)")
+_MSVC_MARKER_RE = re.compile(rb"(?:Microsoft\s+\(R\)\s+Optimizing\s+Compiler|VCRUNTIME140|ucrtbase\.dll)", re.I)
+
+
+@dataclass
+class DetectedBuildProfile:
+    """Inferred target binary format, architecture, compiler, and build flags."""
+
+    binary_path: str
+    binary_format: str = "unknown"       # elf | pe | macho | raw
+    architecture: str = "unknown"        # x86_64 | i386 | aarch64 | arm | unknown
+    language: str = "c"                  # c | cpp | rust | go
+    compiler_family: str = "unknown"     # gcc | clang | msvc | rustc | go | unknown
+    compiler_version: str = ""
+    is_pie: bool = True
+    has_stack_protector: bool = False
+    is_stripped: bool = False
+    estimated_opt_order: list[str] = field(default_factory=lambda: ["-O0", "-O1", "-O2", "-Os"])
+    evidence: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "binary_path": self.binary_path,
+            "binary_format": self.binary_format,
+            "architecture": self.architecture,
+            "language": self.language,
+            "compiler_family": self.compiler_family,
+            "compiler_version": self.compiler_version,
+            "is_pie": self.is_pie,
+            "has_stack_protector": self.has_stack_protector,
+            "is_stripped": self.is_stripped,
+            "estimated_opt_order": list(self.estimated_opt_order),
+            "evidence": list(self.evidence),
+        }
+
+
+@dataclass(frozen=True)
+class BuildCandidate:
+    """One concrete host compiler + flag configuration to test."""
+
+    compiler: str
+    flags: tuple[str, ...]
+    opt_level: str
+    label: str
+    compiler_family: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "compiler": self.compiler,
+            "flags": list(self.flags),
+            "opt_level": self.opt_level,
+            "label": self.label,
+            "compiler_family": self.compiler_family,
+        }
+
+
+@dataclass
+class CompileOutcome:
+    """Result of compiling reconstructed C/C++ with one :class:`BuildCandidate`."""
+
+    ok: bool
+    candidate: BuildCandidate
+    output_binary: Path | None = None
+    stderr: str = ""
+    returncode: int = -1
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "candidate": self.candidate.as_dict(),
+            "output_binary": str(self.output_binary) if self.output_binary else "",
+            "returncode": self.returncode,
+            "stderr_tail": self.stderr[-600:] if self.stderr else "",
+        }
+
+
+def _host_arch() -> str:
+    m = platform.machine().lower()
+    return {
+        "amd64": "x86_64",
+        "x86_64": "x86_64",
+        "x64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "i386": "i386",
+        "i686": "i386",
+    }.get(m, m)
+
+
+def _detect_elf_details(data: bytes, profile: DetectedBuildProfile) -> None:
+    profile.binary_format = "elf"
+    if len(data) < 52:
+        return
+    endian = "<" if data[5] == 1 else ">"
+    e_type = struct.unpack_from(f"{endian}H", data, 16)[0]
+    e_machine = struct.unpack_from(f"{endian}H", data, 18)[0]
+    profile.architecture = _ELF_MACHINES.get(e_machine, f"elf_machine_{e_machine}")
+    # ET_EXEC (2) -> non-PIE; ET_DYN (3) -> PIE or shared library
+    profile.is_pie = (e_type == 3)
+    profile.evidence.append(f"ELF e_type={e_type} ({'PIE/DSO' if profile.is_pie else 'ET_EXEC'}), arch={profile.architecture}")
+
+    # Inspect ELF sections via pyelftools if available (handles .comment, .symtab, C++)
+    try:
+        import io
+        from elftools.elf.elffile import ELFFile
+
+        ef = ELFFile(io.BytesIO(data))
+        symtab = ef.get_section_by_name(".symtab")
+        profile.is_stripped = symtab is None
+        if profile.is_stripped:
+            profile.evidence.append("no .symtab section (stripped)")
+        comment = ef.get_section_by_name(".comment")
+        if comment is not None:
+            raw_comment = comment.data()
+            m_clang = _CLANG_COMMENT_RE.search(raw_comment)
+            m_gcc = _GCC_COMMENT_RE.search(raw_comment)
+            m_rust = _RUSTC_COMMENT_RE.search(raw_comment)
+            if m_rust:
+                profile.compiler_family = "rustc"
+                profile.language = "rust"
+                profile.compiler_version = m_rust.group(1).decode("ascii", errors="ignore")
+                profile.evidence.append(f".comment matched rustc {profile.compiler_version}")
+            elif m_clang:
+                profile.compiler_family = "clang"
+                profile.compiler_version = m_clang.group(1).decode("ascii", errors="ignore")
+                profile.evidence.append(f".comment matched clang {profile.compiler_version}")
+            elif m_gcc:
+                profile.compiler_family = "gcc"
+                profile.compiler_version = m_gcc.group(1).decode("ascii", errors="ignore")
+                profile.evidence.append(f".comment matched gcc {profile.compiler_version}")
+
+        # Inspect imports / dynamic symbols for stack protector and C++
+        dynsym = ef.get_section_by_name(".dynsym")
+        sym_names: set[str] = set()
+        for sec in (dynsym, symtab):
+            if sec is not None:
+                for sym in sec.iter_symbols():
+                    if sym.name:
+                        sym_names.add(sym.name)
+        if "__stack_chk_fail" in sym_names:
+            profile.has_stack_protector = True
+            profile.evidence.append("__stack_chk_fail present")
+        # Exclude standard glibc CRT symbols (__cxa_finalize, __cxa_atexit) present in plain C binaries
+        _cpp_markers = ("__gxx_personality", "__cxa_throw", "__cxa_begin_catch", "__cxa_allocate_exception")
+        if any(n.startswith("_Z") or any(m in n for m in _cpp_markers) for n in sym_names):
+            if profile.language == "c":
+                profile.language = "cpp"
+                profile.evidence.append("C++ mangled/runtime symbols detected")
+
+        # Heuristic optimization hint from .text prologue patterns (x86_64)
+        text = ef.get_section_by_name(".text")
+        if text is not None and profile.architecture == "x86_64":
+            tb = text.data()
+            # Unoptimized GCC/Clang heavily emits push rbp; mov rbp, rsp (55 48 89 e5)
+            # and stack-slot spills (mov DWORD PTR [rbp-...]).
+            fp_prologues = tb.count(b"\x55\x48\x89\xe5")
+            endbr_fp = tb.count(b"\xf3\x0f\x1e\xfa\x55\x48\x89\xe5")
+            endbr_total = tb.count(b"\xf3\x0f\x1e\xfa")
+            if fp_prologues >= 2 and (endbr_total == 0 or (endbr_fp / max(1, endbr_total)) >= 0.45):
+                profile.estimated_opt_order = ["-O0", "-O1", "-O2", "-Os"]
+                profile.evidence.append(f"frame-pointer prologues frequent ({fp_prologues}) -> prioritizing -O0/-O1")
+            else:
+                profile.estimated_opt_order = ["-O2", "-O1", "-Os", "-O0"]
+                profile.evidence.append("frame pointers omitted -> prioritizing -O2/-O1/-Os")
+        return
+    except Exception:
+        pass
+
+    # Fallback raw-byte scan if pyelftools is unavailable
+    if b"__stack_chk_fail" in data:
+        profile.has_stack_protector = True
+    if _CLANG_COMMENT_RE.search(data):
+        profile.compiler_family = "clang"
+        profile.evidence.append("raw scan matched clang")
+    elif _GCC_COMMENT_RE.search(data):
+        profile.compiler_family = "gcc"
+        profile.evidence.append("raw scan matched gcc")
+
+
+def _detect_pe_details(data: bytes, profile: DetectedBuildProfile) -> None:
+    profile.binary_format = "pe"
+    if len(data) >= 0x40:
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_off + 6 <= len(data) and data[pe_off : pe_off + 4] == b"PE\x00\x00":
+            machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+            profile.architecture = {0x8664: "x86_64", 0x014C: "i386", 0xAA64: "aarch64"}.get(
+                machine, f"pe_machine_0x{machine:x}"
+            )
+    if _MSVC_MARKER_RE.search(data):
+        profile.compiler_family = "msvc"
+        profile.evidence.append("PE MSVC runtime markers present")
+    elif _CLANG_COMMENT_RE.search(data):
+        profile.compiler_family = "clang"
+    elif _GCC_COMMENT_RE.search(data):
+        profile.compiler_family = "gcc"
+
+
+def detect_build_profile(
+    binary_path: str | Path,
+    *,
+    engine_metadata: dict[str, Any] | None = None,
+) -> DetectedBuildProfile:
+    """Inspect ``binary_path`` and infer its compiler, arch, language, and flags."""
+    p = Path(binary_path)
+    profile = DetectedBuildProfile(binary_path=str(p))
+    if not p.is_file():
+        return profile
+
+    data = p.read_bytes()
+    if data[:4] == b"\x7fELF":
+        _detect_elf_details(data, profile)
+    elif data[:2] == b"MZ":
+        _detect_pe_details(data, profile)
+    elif data[:4] in {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"}:
+        profile.binary_format = "macho"
+        profile.compiler_family = "clang"
+        profile.architecture = "aarch64" if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"} else "x86_64"
+    else:
+        profile.binary_format = "raw"
+
+    # Cross-check with existing CompilerPersonalityDetector when still unknown
+    if profile.compiler_family == "unknown":
+        try:
+            det = CompilerPersonalityDetector(sample_bytes=data[:2_000_000]).detect_personality()
+            if det.compiler and det.compiler_confidence > 0.0 and not (
+                profile.binary_format == "elf" and det.compiler.lower() == "msvc"
+            ):
+                profile.compiler_family = det.compiler
+                profile.evidence.append(f"CompilerPersonalityDetector={det.compiler} ({det.compiler_confidence:.2f})")
+        except Exception:
+            pass
+
+    # Merge engine metadata hints if supplied
+    if engine_metadata:
+        comp = str(engine_metadata.get("compiler") or "").lower()
+        if profile.compiler_family == "unknown":
+            if "clang" in comp or "llvm" in comp:
+                profile.compiler_family = "clang"
+            elif "gcc" in comp or "gnu" in comp:
+                profile.compiler_family = "gcc"
+            elif "visual" in comp or "msvc" in comp:
+                profile.compiler_family = "msvc"
+
+    return profile
+
+
+def candidate_profiles(
+    profile: DetectedBuildProfile,
+    *,
+    max_candidates: int = 6,
+    allow_alt_compiler: bool = True,
+) -> list[BuildCandidate]:
+    """Return ranked, host-available compiler + flag profiles matching ``profile``."""
+    is_cpp = profile.language == "cpp"
+    host = _host_arch()
+
+    # Determine base hardening/PIE flags to mirror the original binary
+    base_flags: list[str] = []
+    if profile.binary_format == "elf":
+        if not profile.is_pie:
+            base_flags.append("-no-pie")
+        if profile.has_stack_protector:
+            base_flags.append("-fstack-protector-strong")
+        else:
+            base_flags.append("-fno-stack-protector")
+
+    # Select candidate compiler executables available on host
+    compilers: list[tuple[str, str, list[str]]] = []  # (exe, family, extra_target_flags)
+
+    def _add(exe: str, fam: str, extra: list[str] | None = None) -> None:
+        if shutil.which(exe) is not None:
+            compilers.append((exe, fam, list(extra or [])))
+
+    if profile.binary_format == "pe":
+        if profile.architecture == "x86_64":
+            _add("x86_64-w64-mingw32-g++" if is_cpp else "x86_64-w64-mingw32-gcc", "gcc")
+            _add("clang++" if is_cpp else "clang", "clang", ["--target=x86_64-w64-mingw32"])
+        elif profile.architecture == "i386":
+            _add("i686-w64-mingw32-g++" if is_cpp else "i686-w64-mingw32-gcc", "gcc")
+    elif profile.architecture == "aarch64" and host != "aarch64":
+        _add("aarch64-linux-gnu-g++" if is_cpp else "aarch64-linux-gnu-gcc", "gcc")
+        _add("clang++" if is_cpp else "clang", "clang", ["--target=aarch64-linux-gnu"])
+    elif profile.architecture == "i386" and host == "x86_64":
+        _add("g++" if is_cpp else "gcc", "gcc", ["-m32"])
+        _add("clang++" if is_cpp else "clang", "clang", ["-m32"])
+
+    # Native host compilers (ordered with detected compiler family first!)
+    if not compilers or (profile.binary_format == "elf" and profile.architecture in {host, "unknown"}):
+        preferred_order = (
+            [("clang++" if is_cpp else "clang", "clang"), ("g++" if is_cpp else "gcc", "gcc")]
+            if profile.compiler_family == "clang"
+            else [("g++" if is_cpp else "gcc", "gcc"), ("clang++" if is_cpp else "clang", "clang")]
+        )
+        seen_exes = {c[0] for c in compilers}
+        for exe, fam in preferred_order:
+            if exe not in seen_exes:
+                _add(exe, fam)
+
+    if not compilers:
+        # Last-resort fallback to whatever gcc/clang exists
+        for exe, fam in (("gcc", "gcc"), ("clang", "clang")):
+            _add(exe, fam)
+
+    if not allow_alt_compiler and compilers:
+        compilers = compilers[:1]
+
+    candidates: list[BuildCandidate] = []
+    opt_levels = profile.estimated_opt_order or ["-O0", "-O1", "-O2", "-Os"]
+
+    # Primary compiler gets full optimization sweep first
+    if compilers:
+        exe, fam, extra = compilers[0]
+        for opt in opt_levels:
+            flags = tuple(extra + [opt, "-g"] + base_flags)
+            candidates.append(
+                BuildCandidate(
+                    compiler=exe,
+                    flags=flags,
+                    opt_level=opt,
+                    label=f"{exe} {opt}",
+                    compiler_family=fam,
+                )
+            )
+
+    # Alternate compiler gets top 2 optimization levels
+    for exe, fam, extra in compilers[1:]:
+        for opt in opt_levels[:2]:
+            flags = tuple(extra + [opt, "-g"] + base_flags)
+            candidates.append(
+                BuildCandidate(
+                    compiler=exe,
+                    flags=flags,
+                    opt_level=opt,
+                    label=f"{exe} {opt}",
+                    compiler_family=fam,
+                )
+            )
+
+    return candidates[:max_candidates]
+
+
+def _sandbox_wrap_compile(cmd: list[str], source_dirs: list[Path], out_dir: Path) -> list[str]:
+    from . import sandbox
+
+    if not sandbox.available():
+        return cmd
+    ro_binds = sorted({d.resolve() for d in source_dirs if d.exists()})
+    return sandbox.wrap(cmd, writable_dirs=[out_dir.resolve()], readonly_binds=ro_binds)
+
+
+def compile_with_candidate(
+    sources: list[str | Path],
+    output_binary: str | Path,
+    candidate: BuildCandidate,
+    *,
+    include_dirs: list[str | Path] | None = None,
+    tolerant_link: bool = True,
+    auto_main: bool = True,
+    use_sandbox: bool = True,
+    timeout: int = 120,
+) -> CompileOutcome:
+    """Compile one or more C/C++ sources using a specific :class:`BuildCandidate`."""
+    src_paths = [Path(s).resolve() for s in sources]
+    out_path = Path(output_binary).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    inc_paths = [Path(d).resolve() for d in (include_dirs or [])]
+
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as stage_dir:
+        stage = Path(stage_dir)
+        compile_inputs = list(src_paths)
+        if auto_main:
+            has_main = any(
+                re.search(r"\bint\s+main\s*\(", sp.read_text(encoding="utf-8", errors="ignore"))
+                for sp in src_paths
+                if sp.is_file()
+            )
+            if not has_main:
+                stub = stage / "_angerona_stub_main.c"
+                stub.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+                compile_inputs.append(stub)
+
+        cmd: list[str] = [candidate.compiler]
+        cmd.extend(candidate.flags)
+        for inc in inc_paths:
+            cmd.extend(["-I", str(inc)])
+        cmd.extend(str(p) for p in compile_inputs)
+        cmd.extend(["-o", str(out_path)])
+        if tolerant_link:
+            cmd.append("-Wl,--unresolved-symbols=ignore-all")
+
+        final_cmd = (
+            _sandbox_wrap_compile(cmd, [p.parent for p in src_paths] + inc_paths, out_path.parent)
+            if use_sandbox
+            else cmd
+        )
+        try:
+            proc = observed_run(
+                final_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except Exception as exc:
+            return CompileOutcome(ok=False, candidate=candidate, stderr=str(exc), returncode=-1)
+
+        ok = proc.returncode == 0 and out_path.is_file()
+        return CompileOutcome(
+            ok=ok,
+            candidate=candidate,
+            output_binary=out_path if ok else None,
+            stderr=(proc.stderr or proc.stdout or "").strip(),
+            returncode=proc.returncode,
+        )
+
+
+def sweep_best_build(
+    target_binary: str | Path,
+    sources: list[str | Path],
+    work_dir: str | Path,
+    scorer: Callable[[Path, BuildCandidate], float],
+    *,
+    include_dirs: list[str | Path] | None = None,
+    tolerant_link: bool = True,
+    auto_main: bool = True,
+    max_candidates: int = 4,
+    early_stop_score: float = 0.96,
+) -> tuple[CompileOutcome | None, float, list[dict[str, Any]]]:
+    """Compile reconstructed sources across matched toolchain candidates and return the highest-scoring build."""
+    profile = detect_build_profile(target_binary)
+    candidates = candidate_profiles(profile, max_candidates=max_candidates)
+    wdir = Path(work_dir)
+    wdir.mkdir(parents=True, exist_ok=True)
+
+    best_outcome: CompileOutcome | None = None
+    best_score = -1.0
+    history: list[dict[str, Any]] = []
+
+    for idx, cand in enumerate(candidates):
+        out_bin = wdir / f"cand_{idx}_{cand.compiler}_{cand.opt_level.lstrip('-')}.out"
+        outcome = compile_with_candidate(
+            sources,
+            out_bin,
+            cand,
+            include_dirs=include_dirs,
+            tolerant_link=tolerant_link,
+            auto_main=auto_main,
+        )
+        score = 0.0
+        if outcome.ok and outcome.output_binary is not None:
+            try:
+                score = float(scorer(outcome.output_binary, cand))
+            except Exception:
+                score = 0.0
+        history.append(
+            {
+                "candidate": cand.as_dict(),
+                "compiled": outcome.ok,
+                "score": round(score, 4),
+                "error": "" if outcome.ok else outcome.stderr[:300],
+            }
+        )
+        if outcome.ok and score > best_score:
+            best_score = score
+            best_outcome = outcome
+            if best_score >= early_stop_score:
+                break
+
+    return best_outcome, max(0.0, best_score), history

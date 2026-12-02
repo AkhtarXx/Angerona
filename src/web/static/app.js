@@ -156,6 +156,7 @@ function renderDetail(r) {
   renderOverview(r);
   renderDocs(r);
   renderCode(r);
+  renderReconstructed(r);
   renderWorkers(r);
   renderArtifacts(r);
   renderRaw(r);
@@ -242,6 +243,101 @@ function renderCode(r) {
       ${code.length ? `<div class="tree">${code.map(c => c.type === "dir" ? dirRow(c) : fileRow(c)).join("")}</div>`
         : `<div class="muted">No code export yet (run may still be in pre-analyze/export phase).</div>`}
     </div>`;
+}
+
+// ----- reconstructed project (side-by-side bug-hunter viewer)
+function trustBadgeClass(badge) {
+  const b = String(badge || "DRAFT").toUpperCase();
+  if (b === "VERIFIED" || b === "BEHAVIORALLY_VERIFIED") return "trust-verified";
+  if (b === "STRUCTURALLY_VERIFIED") return "trust-struct";
+  if (b === "PARTIAL") return "trust-partial";
+  return "trust-draft";
+}
+
+function renderReconstructed(r) {
+  const panel = $("#tab-reconstructed");
+  if (!panel) return;
+  const rec = r.reconstruction;
+  if (!rec) {
+    panel.innerHTML = `<div class="card"><h3>Reconstructed Project</h3>
+      <div class="muted">No reconstructed project found in this workspace. Run <code>angerona reconstruct &lt;binary&gt;</code> to generate a verified C project.</div>
+    </div>`;
+    return;
+  }
+  const m = rec.summary_metrics || {};
+  const funcs = rec.functions_full || rec.functions || [];
+  const cliStatus = rec.whole_program_behavior?.status || "not_run";
+  panel.innerHTML = `
+    <div class="card"><h3>Reconstruction Scorecard</h3>
+      <div class="summary-band">
+        <div class="summary-tile"><div class="label">Functions</div><div class="value">${m.total_functions ?? funcs.length} (${m.compiled_count ?? 0} compiled)</div></div>
+        <div class="summary-tile"><div class="label">Avg StructDiff</div><div class="value">${Number(m.average_structural_score || 0).toFixed(3)}</div></div>
+        <div class="summary-tile"><div class="label">Behavior Match</div><div class="value">${m.behavior_equivalent_count ?? 0} / ${m.behavior_evaluated_count ?? 0}</div></div>
+        <div class="summary-tile"><div class="label">Whole Build / CLI</div><div class="value">${rec.whole_project_compiled ? "PASS" : "FAIL"} · ${esc(cliStatus)}</div></div>
+      </div>
+      <div class="finding-tags" style="margin-top:12px">
+        <span class="tag" data-file="reconstructed_project/SECURITY_AUDIT_GUIDE.md" tabindex="0" role="button">SECURITY_AUDIT_GUIDE.md</span>
+        <span class="tag" data-file="reconstructed_project/include/reconstructed_types.h" tabindex="0" role="button">reconstructed_types.h</span>
+        <span class="tag" data-file="reconstructed_project/Makefile" tabindex="0" role="button">Makefile</span>
+        <span class="tag" data-file="reconstructed_project/README.md" tabindex="0" role="button">README.md</span>
+      </div>
+    </div>
+    <div class="card"><h3>Reconstructed Functions (click any row for side-by-side comparison)</h3>
+      <div class="recon-table">
+        <div class="recon-row recon-head">
+          <div>Clean Name</div><div>Original @ Addr</div><div>Trust Badge</div><div>StructDiff</div><div>Behavior</div><div>Security</div>
+        </div>
+        ${funcs.map((fn, i) => `
+          <div class="recon-row recon-item" data-recon-idx="${i}" tabindex="0" role="button">
+            <div class="mono"><b>${esc(fn.clean_name)}</b></div>
+            <div class="mono muted">${esc(fn.original_name)} @ ${esc(fn.original_address)}</div>
+            <div><span class="trust-pill ${trustBadgeClass(fn.trust_badge)}">${esc(fn.trust_badge)}</span></div>
+            <div class="mono">${Number(fn.structural_score || 0).toFixed(3)}</div>
+            <div class="mono">${esc(fn.behavioral_status || "—")}</div>
+            <div>${(fn.security_notes || []).length ? `<span class="trust-pill trust-warn">${fn.security_notes.length} note(s)</span>` : `<span class="muted">0</span>`}</div>
+          </div>`).join("")}
+      </div>
+    </div>
+    <div id="reconCompareCard" class="card" hidden>
+      <div class="recon-compare-head">
+        <h3 id="reconCompareTitle">Side-by-Side Comparison</h3>
+        <span id="reconCompareBadge" class="trust-pill"></span>
+      </div>
+      <div id="reconCompareNotes" class="recon-notes"></div>
+      <div class="recon-split">
+        <div class="recon-pane">
+          <div class="recon-pane-title">Clean Reconstructed C</div>
+          <pre id="reconCleanCode" class="fv-content"></pre>
+        </div>
+        <div class="recon-pane">
+          <div class="recon-pane-title">Raw Engine Decompilation (Original)</div>
+          <pre id="reconRawCode" class="fv-content"></pre>
+        </div>
+      </div>
+    </div>`;
+
+  panel.querySelectorAll(".recon-item").forEach(el => {
+    const show = () => {
+      const idx = Number(el.dataset.reconIdx);
+      const fn = funcs[idx];
+      if (!fn) return;
+      panel.querySelectorAll(".recon-item").forEach(x => x.classList.remove("selected"));
+      el.classList.add("selected");
+      $("#reconCompareCard").hidden = false;
+      $("#reconCompareTitle").textContent = `${fn.clean_name}  (${fn.original_name} @ ${fn.original_address})`;
+      const badgeEl = $("#reconCompareBadge");
+      badgeEl.className = "trust-pill " + trustBadgeClass(fn.trust_badge);
+      badgeEl.textContent = `${fn.trust_badge} · StructDiff ${Number(fn.structural_score || 0).toFixed(3)} · ${fn.behavioral_status || "—"}`;
+      const notes = fn.security_notes || [];
+      $("#reconCompareNotes").innerHTML = notes.length
+        ? notes.map(n => `<div class="recon-note"><b>[${esc(String(n.severity || "info").toUpperCase())}] ${esc(n.kind || "note")}:</b> ${esc(n.detail || "")}</div>`).join("")
+        : (fn.summary ? `<div class="muted">${esc(fn.summary)}</div>` : "");
+      $("#reconCleanCode").textContent = fn.code || "(reconstructed code not embedded — open source file above)";
+      $("#reconRawCode").textContent = fn.raw_decompiled || "(raw decompilation unavailable)";
+    };
+    el.addEventListener("click", show);
+    el.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(); } });
+  });
 }
 
 // ----- workers

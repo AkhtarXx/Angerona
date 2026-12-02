@@ -843,7 +843,16 @@ def _run_detail(root: Path) -> dict:
         "artifacts": _collect_artifacts(root),
         "export": _export_summary(root),
         "security": _security_summary(root),
+        "reconstruction": _reconstruction_summary(root),
     }
+
+
+def _reconstruction_summary(root: Path) -> dict | None:
+    map_file = root / "reconstructed_project" / "RECONSTRUCTION_MAP.json"
+    if not map_file.is_file():
+        return None
+    data = _read_json_file(map_file)
+    return data if data else None
 
 
 def _artifact_role(rel: str) -> str:
@@ -851,6 +860,12 @@ def _artifact_role(rel: str) -> str:
         return "run metadata"
     if rel == "live.log":
         return "live agent stream"
+    if rel.startswith("reconstructed_project/src/"):
+        return "reconstructed source"
+    if rel.startswith("reconstructed_project/include/"):
+        return "reconstructed header"
+    if rel.startswith("reconstructed_project/"):
+        return "reconstructed project"
     if rel.startswith("docs/"):
         return "agent report"
     if rel.startswith("code/decompiled/"):

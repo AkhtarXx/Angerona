@@ -92,6 +92,16 @@ def _vendored_installs() -> list[Path]:
     return sorted(installs, key=lambda p: parse_ghidra_version(p.name), reverse=True)
 
 
+def _has_analyze_headless(root: Path) -> bool:
+    return (root / "support" / "analyzeHeadless").exists() or (
+        root / "support" / "analyzeHeadless.bat"
+    ).exists()
+
+
+def _has_java_exe(root: Path) -> bool:
+    return (root / "bin" / "java").exists() or (root / "bin" / "java.exe").exists()
+
+
 def find_ghidra_install() -> Path | None:
     """Locate a Ghidra installation directory.
 
@@ -99,7 +109,7 @@ def find_ghidra_install() -> Path | None:
     common install locations -> analyzeHeadless on PATH.
     """
     env = os.environ.get("GHIDRA_INSTALL_DIR")
-    if env and (Path(env) / "support" / "analyzeHeadless").exists():
+    if env and _has_analyze_headless(Path(env)):
         return Path(env)
 
     vendored = _vendored_installs()
@@ -107,20 +117,24 @@ def find_ghidra_install() -> Path | None:
         return vendored[0]
 
     common: list[Path] = []
-    for base in ("/opt", "/usr/local", str(Path.home()), "/usr/share"):
-        common.extend(Path(base).glob("ghidra_*_PUBLIC"))
-        common.extend(Path(base).glob("ghidra*"))
+    search_bases = ["/opt", "/usr/local", str(Path.home()), str(Path.home() / "ghidra"), "/usr/share"]
+    for base in search_bases:
+        bp = Path(base)
+        if not bp.exists():
+            continue
+        common.extend(bp.glob("ghidra_*_PUBLIC"))
+        common.extend(bp.glob("ghidra*"))
     common = sorted(
-        (c for c in common if (c / "support" / "analyzeHeadless").exists()),
+        (c for c in common if _has_analyze_headless(c)),
         key=lambda p: parse_ghidra_version(p.name), reverse=True,
     )
     if common:
         return common[0]
 
-    which = shutil.which("analyzeHeadless")
+    which = shutil.which("analyzeHeadless") or shutil.which("analyzeHeadless.bat")
     if which:
         p = Path(which).resolve().parent.parent
-        if (p / "support" / "analyzeHeadless").exists():
+        if _has_analyze_headless(p):
             return p
     return None
 
@@ -128,18 +142,25 @@ def find_ghidra_install() -> Path | None:
 def find_java_home() -> str | None:
     """Locate a JDK 21+ for Ghidra (JAVA_HOME env or common JVM dirs)."""
     env = os.environ.get("JAVA_HOME")
-    if env and (Path(env) / "bin" / "java").exists():
+    if env and _has_java_exe(Path(env)):
         return env
-    for base in ("/usr/lib/jvm", "/Library/Java/JavaVirtualMachines", "/opt/java"):
+    search_dirs = ["/usr/lib/jvm", "/Library/Java/JavaVirtualMachines", "/opt/java"]
+    if platform.system() == "Windows":
+        search_dirs.extend([
+            r"C:\Program Files\Eclipse Adoptium",
+            r"C:\Program Files\Java",
+            r"C:\Program Files\Microsoft",
+        ])
+    for base in search_dirs:
         b = Path(base)
         if not b.exists():
             continue
         for cand in sorted(b.glob("*"), reverse=True):
-            java = cand / "bin" / "java"
-            if not java.exists():
-                java = cand / "Contents" / "Home" / "bin" / "java"
-            if java.exists():
-                return str(java.parent.parent)
+            if _has_java_exe(cand):
+                return str(cand)
+            mac_home = cand / "Contents" / "Home"
+            if _has_java_exe(mac_home):
+                return str(mac_home)
     return None
 
 

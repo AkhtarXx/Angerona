@@ -563,10 +563,21 @@ class ConvergenceLoop:
                     for csrc in c_files:
                         try:
                             addr = claimed_function_address(csrc, prev_report)
+                            # Load raw engine decompiled body when present so codealign-style
+                            # per-region repair hints fire automatically on structural divergence.
+                            orig_body = ""
+                            decomp_dir = self.ws.code_dir / "decompiled"
+                            if decomp_dir.is_dir():
+                                matches_dec = list(decomp_dir.glob(f"{csrc.stem}*.c"))
+                                if not matches_dec and addr is not None:
+                                    matches_dec = list(decomp_dir.glob(f"*{hex(addr)[2:]}*.c"))
+                                if matches_dec:
+                                    orig_body = matches_dec[0].read_text(encoding="utf-8", errors="ignore")
                             results = bd.verify_reconstruction(
                                 self.cfg, self.ws, self.binary, csrc,
                                 function_address=addr,
                                 similarity_threshold=self.bindiff_threshold,
+                                original_body=orig_body,
                             )
                         except Exception as exc:  # noqa: BLE001
                             # verify_reconstruction raises with a parsed real-C-error

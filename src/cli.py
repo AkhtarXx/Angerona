@@ -2757,7 +2757,239 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-steps", type=int, default=0, help="Symbolic max steps.")
     s.set_defaults(func=_cmd_enrich_workspace)
 
+    s = sub.add_parser("reconstruct",
+                       help="Reconstruct clean, compilable, evidence-verified C source project using AI + BinDiff/StructDiff + behavioral checks.")
+    s.add_argument("binary", help="Path to target compiled binary (ELF/PE/Mach-O).")
+    _add_engine_arg(s)
+    s.add_argument("--model", default="@cf/zai-org/glm-5.3",
+                   help="Primary Cloudflare Workers AI open-source reasoning model.")
+    s.add_argument("--reviewer-model", default="@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+                   help="Independent multi-model security reviewer.")
+    s.add_argument("--repair-model", default="@cf/qwen/qwen3.8-27b",
+                   help="Specialist reasoning model for final repair attempts.")
+    s.add_argument("--thinking", choices=["max", "high", "medium", "low", "none"], default="max",
+                   help="Reasoning/thinking effort level (default: max).")
+    s.add_argument("--max-rounds", type=int, default=3,
+                   help="Max reconstruct->verify->repair rounds per function.")
+    s.add_argument("--threshold", type=float, default=0.72,
+                   help="Structural binary similarity verification threshold (0..1).")
+    s.add_argument("--max-functions", type=int, default=40,
+                   help="Max application functions to reconstruct (0 = all).")
+    s.add_argument("--cf-creds", default=None,
+                   help="Path to external Cloudflare credentials file (or use CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN env).")
+    s.add_argument("--output-dir", default=None,
+                   help="Parent directory for the generated run workspace.")
+    s.add_argument("--analysis-json", default=None,
+                   help="Optional pre-exported engine analysis.json to reuse.")
+    s.add_argument("--cli-test", action="append", default=[],
+                   help="Extra CLI argument string for whole-program behavioral comparison (repeatable).")
+    s.add_argument("--no-behavior-verify", action="store_true",
+                   help="Skip Unicorn/GDB/CLI behavioral equivalence verification.")
+    s.add_argument("--no-security-review", action="store_true",
+                   help="Skip independent multi-model security audit guide generation.")
+    s.add_argument("--adaptive-routing", action="store_true",
+                   help="Route simple low-Halstead functions to fast reasoning model (BAR '26).")
+    s.add_argument("--two-phase-skin", action="store_true",
+                   help="Run optional SK2Decompile + DeGPT MSSC Phase-2 readability naming pass.")
+    s.add_argument("--no-symbolic-seeds", action="store_true",
+                   help="Disable SymDec angr symbolic seed discovery before Unicorn/GDB replay.")
+    s.add_argument("--no-deflate", action="store_true",
+                   help="Disable DEFLATE-D deterministic pre-LLM token compression.")
+    s.add_argument("--no-ddpf", action="store_true",
+                   help="Disable CoDe-R Dynamic Dual-Path Fallback on compile failures.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON result.")
+    s.set_defaults(func=_cmd_reconstruct)
+
+    s = sub.add_parser("cf-models",
+                       help="List curated (and optional --live) Cloudflare Workers AI open-source reasoning models.")
+    s.add_argument("--live", action="store_true", help="Query live Cloudflare Workers AI model catalog.")
+    s.add_argument("--cf-creds", default=None, help="Path to external Cloudflare credentials file.")
+    s.set_defaults(func=_cmd_cf_models)
+
+    s = sub.add_parser("struct-diff",
+                       help="Run Angerona Native compiled-binary structural diff between original and recompiled binaries.")
+    s.add_argument("original_binary")
+    s.add_argument("recompiled_binary")
+    s.add_argument("--function", default=None, help="Single recompiled function name to diff.")
+    s.add_argument("--orig-name", default=None, help="Original function name (if unstripped).")
+    s.add_argument("--orig-address", default=None, help="Original function virtual address (hex/int, for stripped binaries).")
+    s.add_argument("--orig-size", default=None, help="Original function byte size (for stripped binaries).")
+    s.add_argument("--threshold", type=float, default=0.72)
+    s.set_defaults(func=_cmd_struct_diff)
+
+    s = sub.add_parser("binary-equiv",
+                       help="Verify reconstructed C function directly against original binary machine code via Unicorn/GDB.")
+    s.add_argument("original_binary")
+    s.add_argument("recompiled_binary")
+    s.add_argument("reconstructed_c", help="Path to reconstructed C source file (for signature parsing).")
+    s.add_argument("--function", required=True, help="Function name in recompiled binary.")
+    s.add_argument("--orig-address", required=True, help="Original function virtual address in original binary (hex/int).")
+    s.add_argument("--orig-name", default=None, help="Optional original symbol name.")
+    s.add_argument("--cases", type=int, default=16, help="Number of differential test vectors.")
+    s.set_defaults(func=_cmd_binary_equiv)
+
+    s = sub.add_parser("hardened-triage",
+                       help="Run fast zero-LLM triage for hardened, packed, encrypted, Go, Rust, PE .pdata, ELF .eh_frame, and Mach-O Swift/ObjC binaries.")
+    s.add_argument("binary", help="Path to target compiled binary.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.set_defaults(func=_cmd_hardened_triage)
+
     return p
+
+
+def _cmd_reconstruct(ns) -> int:
+    from .analysis.reconstructor import ReconstructConfig, reconstruct_binary
+
+    cli_cases: list[dict] = []
+    for raw_case in (getattr(ns, "cli_test", None) or []):
+        import shlex as _shlex
+        cli_cases.append({"args": _shlex.split(raw_case), "stdin": ""})
+
+    rcfg = ReconstructConfig(
+        engine=_resolve_engine(ns),
+        primary_model=ns.model,
+        reviewer_model=ns.reviewer_model,
+        repair_model=ns.repair_model,
+        thinking=ns.thinking,
+        max_rounds=ns.max_rounds,
+        structural_threshold=ns.threshold,
+        verify_behavior=not ns.no_behavior_verify,
+        run_security_review=not ns.no_security_review,
+        max_functions=ns.max_functions,
+        creds_file=ns.cf_creds,
+        output_dir=ns.output_dir,
+        preexported_analysis=ns.analysis_json,
+        cli_test_cases=cli_cases,
+        deflate_input=not ns.no_deflate,
+        adaptive_routing=ns.adaptive_routing,
+        symbolic_seeds=not ns.no_symbolic_seeds,
+        two_phase_skin=ns.two_phase_skin,
+        ddpf_fallback=not ns.no_ddpf,
+    )
+    def _progress(msg: str) -> None:
+        if not ns.json:
+            print(msg, flush=True)
+
+    result = reconstruct_binary(ns.binary, rcfg, progress_cb=_progress)
+    if ns.json:
+        print(json.dumps(result.as_dict(), indent=2))
+    else:
+        m = result.summary_metrics
+        print("\n=== Reconstruction Complete ===")
+        print(f"Project dir    : {result.project_dir}")
+        print(f"Audit guide    : {result.security_audit_guide}")
+        print(f"Functions      : {m.get('total_functions', 0)} (compiled={m.get('compiled_count', 0)})")
+        print(f"Avg StructDiff : {m.get('average_structural_score', 0.0):.3f}")
+        print(f"Behavior match : {m.get('behavior_equivalent_count', 0)}/{m.get('behavior_evaluated_count', 0)}")
+        print(f"Whole build    : {'PASS' if result.whole_project_compiled else 'FAIL'}")
+        print(f"CLI diff       : {result.whole_program_behavior.get('status', 'not_run')}")
+        print(f"Trust badges   : {m.get('badges', {})}")
+    return 0 if (result.whole_project_compiled or result.summary_metrics.get("compiled_count", 0) > 0) else 2
+
+
+def _cmd_cf_models(ns) -> int:
+    from .agents.cloudflare_ai import (
+        CLOUDFLARE_REASONING_MODELS,
+        CloudflareAIClient,
+        DEFAULT_PRIMARY_MODEL,
+        DEFAULT_REPAIR_MODEL,
+        DEFAULT_REVIEWER_MODEL,
+    )
+    payload: dict = {
+        "defaults": {
+            "primary_reconstructor": DEFAULT_PRIMARY_MODEL,
+            "reviewer": DEFAULT_REVIEWER_MODEL,
+            "repair": DEFAULT_REPAIR_MODEL,
+            "thinking": "max",
+        },
+        "curated_models": [
+            {
+                "model_id": m.model_id,
+                "alias": m.alias,
+                "family": m.family,
+                "context_window": m.context_window,
+                "max_effort": m.max_effort,
+                "supported_efforts": list(m.supported_efforts),
+                "role_strength": m.role_strength,
+                "description": m.description,
+            }
+            for m in CLOUDFLARE_REASONING_MODELS
+        ],
+    }
+    if ns.live:
+        client = CloudflareAIClient(creds_file=ns.cf_creds)
+        payload["live_catalog"] = client.list_available_models()
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_struct_diff(ns) -> int:
+    from .analysis.structdiff import diff_binaries, diff_function_binaries
+
+    if ns.function:
+        orig_addr = int(ns.orig_address, 0) if ns.orig_address else None
+        orig_size = int(ns.orig_size, 0) if ns.orig_size else None
+        res = diff_function_binaries(
+            ns.original_binary,
+            ns.recompiled_binary,
+            original_name=ns.orig_name or ns.function,
+            original_address=orig_addr,
+            original_size=orig_size,
+            recompiled_name=ns.function,
+            threshold=ns.threshold,
+        )
+        print(json.dumps(res.as_dict(), indent=2))
+        return 0 if res.verified else 1
+    report = diff_binaries(
+        ns.original_binary,
+        ns.recompiled_binary,
+        threshold=ns.threshold,
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report.get("verified_count", 0) > 0 else 1
+
+
+def _cmd_binary_equiv(ns) -> int:
+    from .analysis.binary_bequiv import verify_function_behavior
+
+    c_src = Path(ns.reconstructed_c).read_text(encoding="utf-8", errors="ignore")
+    orig_addr = int(ns.orig_address, 0)
+    res = verify_function_behavior(
+        ns.original_binary,
+        ns.recompiled_binary,
+        original_address=orig_addr,
+        original_name=ns.orig_name,
+        recompiled_name=ns.function,
+        reconstructed_c=c_src,
+        case_count=ns.cases,
+    )
+    print(json.dumps(res.as_dict(), indent=2))
+    return 0 if res.equivalent else 1
+
+
+def _cmd_hardened_triage(ns) -> int:
+    from .analysis.compiler_matcher import detect_build_profile
+    from .analysis.prod_binary_recovery import (
+        recover_go_metadata,
+        recover_macho_runtime_metadata,
+        recover_rust_metadata,
+        recover_unwind_metadata,
+    )
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: binary not found: {bp}", file=sys.stderr)
+        return 1
+    payload = {
+        "binary": str(bp),
+        "build_profile": detect_build_profile(bp).as_dict(),
+        "go": recover_go_metadata(bp).as_dict(),
+        "rust": recover_rust_metadata(bp).as_dict(),
+        "unwind": recover_unwind_metadata(bp).as_dict(),
+        "macho": recover_macho_runtime_metadata(bp).as_dict(),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
 
 
 def _cmd_web(ns) -> int:
