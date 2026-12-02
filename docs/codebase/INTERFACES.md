@@ -57,6 +57,11 @@
 | `execution-status` | Show available execution backends and selection status. |
 | `probe-run` | Run a bounded native/emulation function probe and capture observations. |
 | `enrich-workspace` | Apply runtime probes iteratively across a workspace graph. |
+| `reconstruct` | End-to-end whole-project AI source reconstruction (IDA/Ghidra -> Cloudflare Workers AI max-thinking -> compiler/flag matching -> StructDiff/BinDiff + Unicorn/GDB/CLI behavioral verification -> clean C project + Trust Badges + Security Audit Guide). |
+| `cf-models` | List curated (and optional `--live`) Cloudflare Workers AI open-source reasoning models and thinking-effort profiles. |
+| `struct-diff` | Run compiled-binary structural diff between an original binary and a recompiled binary. |
+| `binary-equiv` | Run direct Unicorn/GDB behavioral equivalence verification of reconstructed C against the original binary. |
+| `hardened-triage` | Run zero-LLM hardened/production binary triage (Go `.gopclntab`, Rust crates/panic/vtables, ELF `.eh_frame` & PE `.pdata`/`GuardCF` unwind tables, Mach-O ObjC/Swift 5+ metadata). |
 
 Run `angerona <command> --help` for the authoritative option set. Parser flags are
 not duplicated here because defaults and choices change more often than command
