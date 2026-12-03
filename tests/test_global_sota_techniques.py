@@ -596,3 +596,50 @@ def test_reconstructor_exercises_vuln_erasure_repair_ddpf_and_metrics(tmp_path: 
     assert res.summary_metrics["ddpf_fallbacks_used"] == 1
     assert res.summary_metrics["average_r2i_score"] > 0.70
     assert res.summary_metrics["average_d_score"] > 0.50
+
+
+class _TimeoutAI:
+    """Provider that never answers, like a Workers AI read timeout on every model."""
+
+    def __init__(self) -> None:
+        self.usage = UsageLedger()
+        self.calls = 0
+
+    def chat(self, messages, **kwargs):
+        self.calls += 1
+        raise RuntimeError("Cloudflare Workers AI request failed across all models: The read operation timed out")
+
+
+@pytest.mark.skipif(not (_has_gcc() and sys.platform.startswith("linux")), reason="Requires Linux + gcc")
+def test_reconstructor_survives_provider_failure_with_raw_decompilation(tmp_path: Path):
+    c_src = tmp_path / "t.c"
+    c_src.write_text(
+        "#include <stdint.h>\n"
+        "__attribute__((noinline)) uint32_t calc(uint32_t x) { return (x * 33u) ^ 0x1234u; }\n"
+        "int main(int argc, char **argv) { (void)argv; return (int)calc((uint32_t)argc); }\n",
+        encoding="utf-8",
+    )
+    bin_path = tmp_path / "t"
+    subprocess.run(["gcc", "-O1", "-no-pie", str(c_src), "-o", str(bin_path)], check=True)
+    addr = next(
+        int(p[0], 16) for p in (l.split() for l in subprocess.check_output(["nm", str(bin_path)], text=True).splitlines())
+        if len(p) == 3 and p[2] == "calc"
+    )
+    analysis_json = tmp_path / "analysis.json"
+    analysis_json.write_text(json.dumps({"metadata": {"compiler": "gcc"}, "functions": [{
+        "name": "FUN_calc", "entry": hex(addr), "size": 32, "callees": [], "strings": [],
+        "decompiled": "uint32_t FUN_calc(uint32_t param_1) { return (param_1 * 33) ^ 0x1234; }",
+    }]}), encoding="utf-8")
+
+    ai = _TimeoutAI()
+    res = reconstruct_binary(bin_path, ReconstructConfig(
+        engine="ghidra", max_rounds=3, output_dir=str(tmp_path / "runs"),
+        preexported_analysis=str(analysis_json), run_security_review=False,
+        use_google_bindiff=False, verify_behavior=False, ddpf_fallback=True,
+    ), ai_client=ai)
+
+    (fn,) = [f for f in res.functions if f.original_name == "FUN_calc"]
+    assert fn.model_used == "raw-decompilation"
+    assert "0x1234" in fn.code
+    # Round 1 falls back to the raw decompilation; round 2 stops on the next failure.
+    assert ai.calls <= 3

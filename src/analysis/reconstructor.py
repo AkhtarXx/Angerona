@@ -35,7 +35,7 @@ import shutil
 import tempfile
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -187,6 +187,9 @@ class ReconstructConfig:
     cli_test_cases: list[dict[str, Any]] = field(default_factory=list)
     use_google_bindiff: bool = True
     request_timeout: int = 120
+    # Total SSE stream time per call; stalls are still caught by the per-read socket timeout.
+    sse_wall_budget: float = 900.0
+    resume_from: str | None = None               # previous run workspace whose journal.jsonl is reused
     # Cross-country SOTA pipeline upgrades (Germany/Spain/China/Korea/USA/Singapore)
     deflate_input: bool = True                   # DEFLATE-D token compression
     adaptive_routing: bool = False               # Halstead-complexity model routing (BAR '26)
@@ -329,6 +332,61 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_JOURNAL_NAME = "journal.jsonl"
+_FUNCTION_FIELDS = {f.name for f in fields(ReconstructedFunction)}
+
+
+# Config fields that change what a function's reconstruction would be; paths and budgets are excluded.
+_JOURNAL_CONFIG_FIELDS = (
+    "engine", "primary_model", "reviewer_model", "repair_model", "thinking", "max_rounds",
+    "structural_threshold", "verify_behavior", "use_google_bindiff", "deflate_input", "adaptive_routing",
+    "symbolic_seeds", "vuln_erasure_guard", "two_phase_skin", "ddpf_fallback",
+)
+
+
+def _journal_key(target_sha: str, fdict: dict[str, Any], rcfg: "ReconstructConfig", prev_key: str) -> str:
+    """Identity of one function's reconstruction: a saved result is reused only under the same key.
+
+    Chained on a digest of the previous function's journaled result, because bottom-up reconstruction feeds
+    each function the shared header built by all earlier ones: if an earlier function is redone with a
+    different result, every later saved result is stale.
+    """
+    ident = {
+        "target_sha256": target_sha,
+        "entry": str(fdict.get("entry") or fdict.get("address") or ""),
+        "size": int(fdict.get("size") or 0),
+        "decompiled_sha256": hashlib.sha256(
+            str(fdict.get("decompiled") or fdict.get("decompilation") or "").encode("utf-8")
+        ).hexdigest(),
+        "config": {name: getattr(rcfg, name) for name in _JOURNAL_CONFIG_FIELDS},
+        "prompt_sha256": hashlib.sha256(_RECONSTRUCT_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        "prev": prev_key,
+    }
+    return hashlib.sha256(json.dumps(ident, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _load_journal(resume_from: str | None) -> dict[str, dict[str, Any]]:
+    """Read finished function entries from a previous run's journal, keyed by _journal_key."""
+    if not resume_from:
+        return {}
+    path = Path(resume_from).expanduser() / "raw" / "_reconstruct_stage" / _JOURNAL_NAME
+    if not path.is_file():
+        raise FileNotFoundError(f"No reconstruction journal to resume from: {path}")
+    entries: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # a crash can leave one truncated last line
+        if isinstance(entry, dict) and isinstance(entry.get("key"), str) and isinstance(entry.get("record"), dict):
+            entries[entry["key"]] = entry
+    return entries
+
+
+def _record_from_journal(entry: dict[str, Any]) -> ReconstructedFunction:
+    return ReconstructedFunction(**{k: v for k, v in entry["record"].items() if k in _FUNCTION_FIELDS})
 
 
 def _parse_addr(val: Any) -> int:
@@ -1112,6 +1170,7 @@ def reconstruct_binary(
         primary_model=rcfg.primary_model,
         default_thinking=rcfg.thinking,
         timeout=rcfg.request_timeout,
+        sse_wall_budget=rcfg.sse_wall_budget,
     )
 
     header_state = ProjectHeaderState()
@@ -1204,6 +1263,41 @@ def reconstruct_binary(
         except Exception:
             google_bindiff_ready = False
 
+    resumed_entries = _load_journal(rcfg.resume_from)
+    journal_path = stage_root / _JOURNAL_NAME
+    prev_journal_key = ""
+    resumed_count = 0
+    if resumed_entries:
+        ws.meta["resumed_from"] = str(rcfg.resume_from)
+        ws._save_meta()
+        ws.log("reconstruct", f"Resuming from {rcfg.resume_from}: {len(resumed_entries)} journaled function(s)")
+
+    def _commit_function(idx: int, orig_name: str, record: ReconstructedFunction, types_block: str, key: str) -> str:
+        """Apply one function's result to shared state and journal it; returns the chain digest for the next key."""
+        # Same header/state mutations for fresh and resumed functions, so resume replays bottom-up state exactly.
+        reconstructed.append(record)
+        used_clean_names.add(record.clean_name)
+        header_state.add_types(types_block)
+        header_state.register_function(orig_name, record.clean_name, record.prototype)
+        if record.compiled and record.winning_compiler:
+            compiler_votes.append((record.winning_compiler, record.winning_flags))
+        if record.compiled and not record.is_main:
+            stable_helper = stage_root / f"verified_{idx:03d}_{record.clean_name}.c"
+            stable_helper.write_text('#include "reconstructed_types.h"\n\n' + record.code + "\n", encoding="utf-8")
+            verified_helper_sources.append(stable_helper)
+        for cc_item in record.suggested_cli_cases:
+            if isinstance(cc_item, dict) and "args" in cc_item:
+                raw_a = cc_item.get("args")
+                if isinstance(raw_a, list) and all(isinstance(x, str) and len(x) <= 24 and "\x00" not in x for x in raw_a):
+                    collected_cli_cases.append(cc_item)
+        line = json.dumps({"key": key, "record": asdict(record), "types": types_block}, sort_keys=True)
+        with journal_path.open("a", encoding="utf-8") as jf:
+            jf.write(line + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
+        # Chain on the result, not the key: a redone earlier function with different output invalidates later ones.
+        return hashlib.sha256(line.encode("utf-8")).hexdigest()
+
     # Step 4: Bottom-up per-function reconstruct -> compile -> StructDiff/BinDiff -> SymDec+Behavioral verify -> repair
     for idx, fdict in enumerate(ordered_funcs, 1):
         orig_name = str(fdict.get("name") or f"func_{idx}")
@@ -1211,6 +1305,17 @@ def reconstruct_binary(
         orig_size = int(fdict.get("size") or 0)
         raw_decomp = str(fdict.get("decompiled") or fdict.get("decompilation") or "")
         is_main = (orig_name == main_orig_name) or (orig_name == "main")
+
+        journal_key = _journal_key(target_sha, fdict, rcfg, prev_journal_key)
+        if journal_key in resumed_entries:
+            entry = resumed_entries[journal_key]
+            record = _record_from_journal(entry)
+            prev_journal_key = _commit_function(idx, orig_name, record, str(entry.get("types") or ""), journal_key)
+            resumed_count += 1
+            _emit(f"    -> [{record.trust_badge}] {record.clean_name} (resumed from journal)")
+            continue
+        if resumed_entries and resumed_count == 0 and idx == 1:
+            ws.log("reconstruct", "Resume journal does not match this binary/config/prompt; reconstructing from scratch")
 
         # DEFLATE-D compression -> ProMBA/SiMBA/dewolf/Combing cleanup -> CFF un-flattening -> Z3 Opaque Predicate pruning -> FidelityGPT var compression
         deflate_res = deflate_decompiled_c(raw_decomp) if rcfg.deflate_input else None
@@ -1578,19 +1683,29 @@ def reconstruct_binary(
                 else (routed_model if round_no == 1 else rcfg.primary_model)
             )
             thinking_for_round = routed_thinking if round_no == 1 else rcfg.thinking
-            resp = client.chat(
-                conversation,
-                model=model_for_round,
-                thinking=thinking_for_round,
-                temperature=0.1,
-                max_tokens=16384,
-            )
-            conversation.append({"role": "assistant", "content": resp.content})
+            resp = None
+            try:
+                resp = client.chat(
+                    conversation,
+                    model=model_for_round,
+                    thinking=thinking_for_round,
+                    temperature=0.1,
+                    max_tokens=16384,
+                )
+            except Exception as exc:
+                # One function's provider failure must not abort the whole project run.
+                ws.log("reconstruct", f"{orig_name} round={round_no}: AI request failed: {exc}")
+                if best_record is not None:
+                    break
+            # Without any AI candidate yet, evaluate the raw decompilation so the function still gets a record.
+            ai_text = resp.content if resp is not None else f"```c\n{raw_decomp}\n```"
+            if resp is not None:
+                conversation.append({"role": "assistant", "content": ai_text})
 
             try:
-                parsed = extract_json_object(resp.content)
+                parsed = extract_json_object(ai_text)
             except Exception:
-                code_fb = extract_code_block(resp.content)
+                code_fb = extract_code_block(ai_text)
                 parsed = {
                     "clean_name": "main" if is_main else _sanitize_c_ident(orig_name, f"reconstructed_fn_{idx}"),
                     "prototype": "",
@@ -1624,7 +1739,7 @@ def reconstruct_binary(
                 code_body=code_body,
                 proto=proto,
                 parsed_obj=parsed,
-                model_used_name=resp.model,
+                model_used_name=resp.model if resp is not None else "raw-decompilation",
             )
 
             if rank > best_rank:
@@ -1775,21 +1890,7 @@ def reconstruct_binary(
             except Exception as exc:
                 ws.log("reconstruct", f"Phase-2 skin skipped for {best_record.clean_name}: {exc}")
 
-        reconstructed.append(best_record)
-        used_clean_names.add(best_record.clean_name)
-        header_state.add_types(best_types)
-        header_state.register_function(orig_name, best_record.clean_name, best_record.prototype)
-        if best_record.compiled and best_record.winning_compiler:
-            compiler_votes.append((best_record.winning_compiler, best_record.winning_flags))
-        if best_record.compiled and not best_record.is_main and best_stage_file is not None:
-            stable_helper = stage_root / f"verified_{idx:03d}_{best_record.clean_name}.c"
-            stable_helper.write_text('#include "reconstructed_types.h"\n\n' + best_record.code + "\n", encoding="utf-8")
-            verified_helper_sources.append(stable_helper)
-        for cc_item in best_record.suggested_cli_cases:
-            if isinstance(cc_item, dict) and "args" in cc_item:
-                raw_a = cc_item.get("args")
-                if isinstance(raw_a, list) and all(isinstance(x, str) and len(x) <= 24 and "\x00" not in x for x in raw_a):
-                    collected_cli_cases.append(cc_item)
+        prev_journal_key = _commit_function(idx, orig_name, best_record, best_types, journal_key)
 
         _emit(
             f"    -> [{best_record.trust_badge}] {best_record.clean_name} "
@@ -2046,6 +2147,7 @@ def reconstruct_binary(
 
     summary_metrics = {
         "total_functions": total,
+        "resumed_functions": resumed_count,
         "compiled_count": compiled_n,
         "compile_rate": round(compiled_n / total, 4) if total else 0.0,
         "structural_verified_count": struct_v_n,

@@ -341,7 +341,7 @@ def _lookup_elf_symbol_address(binary_path: Path, symbol_name: str) -> int | Non
 
 
 def _normalize_entry_address(loaded: LoadedBinary, addr: int) -> int:
-    """Resolve Ghidra PIE base (0x100000) or raw file offset onto loaded.runtime_base."""
+    """Resolve Ghidra PIE base (0x100000) or raw file offset onto loaded.load_base."""
     # Direct match in any loaded segment
     for seg in loaded.segments:
         if seg.runtime_address <= addr < seg.runtime_address + max(seg.memory_size, 1):
@@ -349,12 +349,12 @@ def _normalize_entry_address(loaded: LoadedBinary, addr: int) -> int:
     # Ghidra maps PIE ELF at 0x100000 while loaders.py maps PIE at 0x400000
     if addr >= 0x100000:
         rel = addr - 0x100000
-        cand = loaded.runtime_base + rel
+        cand = loaded.load_base + rel
         for seg in loaded.segments:
             if seg.runtime_address <= cand < seg.runtime_address + max(seg.memory_size, 1):
                 return cand
     # Raw offset relative to ELF base 0
-    cand = loaded.runtime_base + addr
+    cand = loaded.load_base + addr
     for seg in loaded.segments:
         if seg.runtime_address <= cand < seg.runtime_address + max(seg.memory_size, 1):
             return cand

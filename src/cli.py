@@ -2790,6 +2790,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Path to external Cloudflare credentials file (or use CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN env).")
     s.add_argument("--output-dir", default=None,
                    help="Parent directory for the generated run workspace.")
+    s.add_argument("--resume-workspace", default=None,
+                   help="Previous reconstruct workspace: reuse its journaled functions (and its analysis.json "
+                        "unless --analysis-json is given). A new workspace is always created.")
     s.add_argument("--analysis-json", default=None,
                    help="Optional pre-exported engine analysis.json to reuse.")
     s.add_argument("--cli-test", action="append", default=[],
@@ -2848,6 +2851,14 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _resume_analysis_json(resume_workspace: str | None) -> str | None:
+    # Reuse the earlier export so resumed functions keep the exact decompiled text their journal keys hash.
+    if not resume_workspace:
+        return None
+    candidate = _Path(resume_workspace).expanduser() / "code" / "analysis.json"
+    return str(candidate) if candidate.is_file() else None
+
+
 def _cmd_reconstruct(ns) -> int:
     from .analysis.reconstructor import ReconstructConfig, reconstruct_binary
 
@@ -2869,7 +2880,8 @@ def _cmd_reconstruct(ns) -> int:
         max_functions=ns.max_functions,
         creds_file=ns.cf_creds,
         output_dir=ns.output_dir,
-        preexported_analysis=ns.analysis_json,
+        preexported_analysis=ns.analysis_json or _resume_analysis_json(ns.resume_workspace),
+        resume_from=ns.resume_workspace,
         cli_test_cases=cli_cases,
         deflate_input=not ns.no_deflate,
         adaptive_routing=ns.adaptive_routing,

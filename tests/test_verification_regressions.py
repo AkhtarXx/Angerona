@@ -340,3 +340,16 @@ def test_cli_differential_limits_real_output(tmp_path):
     assert result.cases_passed == result.cases_unevaluable == 1
     assert result.cases_total == 2
     assert "limit" in result.detail
+
+
+@pytest.mark.skipif(not Path("/usr/bin/rev").is_file(), reason="needs a real PIE ELF")
+def test_normalize_entry_address_maps_ghidra_pie_base_onto_load_base():
+    from src.analysis.binary_bequiv import _normalize_entry_address
+    from src.execution.loaders import load_binary
+
+    loaded = load_binary("/usr/bin/rev")
+    text = next(s for s in loaded.segments if "x" in s.permissions)
+    offset = text.runtime_address - loaded.load_base
+    # Ghidra places PIE images at 0x100000; the loader uses load_base.
+    assert _normalize_entry_address(loaded, 0x100000 + offset) == text.runtime_address
+    assert _normalize_entry_address(loaded, offset) == text.runtime_address

@@ -141,6 +141,18 @@ unevaluable whole-program cases. With `--no-behavior-verify`, exit 0 requires a
 strict whole-project link. Source-only corroboration of a finding carries the
 `EVIDENCE_CORROBORATED` verdict when it has an original address hint.
 
+Each finished function is appended and fsynced to
+`raw/_reconstruct_stage/journal.jsonl`. `reconstruct --resume-workspace <dir>`
+creates a new workspace and reuses a journaled function only when its key matches:
+target SHA-256, function entry/size, decompiled text, output-affecting options,
+system prompt, and the previous function's journaled result. A changed earlier
+result therefore invalidates every later entry. The earlier `code/analysis.json`
+is reused unless `--analysis-json` is given; a truncated last line is ignored and
+a missing journal is an error. `summary_metrics.resumed_functions` and
+`run.json` `resumed_from` record the reuse. A provider failure on one function no
+longer aborts the run: it keeps the best candidate, or evaluates the raw
+decompilation (`model_used = "raw-decompilation"`) when there is none.
+
 `run` and `full-re` accept `--anchor-idl`; `audit-resume` accepts the same option for
 an IDL relocated since checkpoint creation. `ANGERONA_ANCHOR_IDL` is the environment
 equivalent. Without an explicit path, only an IDL whose decoded program public key is
