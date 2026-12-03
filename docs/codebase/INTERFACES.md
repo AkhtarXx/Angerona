@@ -60,7 +60,7 @@
 | `reconstruct` | End-to-end whole-project AI source reconstruction (IDA/Ghidra -> Cloudflare Workers AI max-thinking -> compiler/flag matching -> StructDiff/BinDiff + Unicorn/GDB/CLI behavioral verification -> clean C project + Trust Badges + Security Audit Guide). |
 | `cf-models` | List curated (and optional `--live`) Cloudflare Workers AI open-source reasoning models and thinking-effort profiles. |
 | `struct-diff` | Run compiled-binary structural diff between an original binary and a recompiled binary. |
-| `binary-equiv` | Run direct Unicorn/GDB behavioral equivalence verification of reconstructed C against the original binary. |
+| `binary-equiv` | Compare declared behavior against the original binary through the supported Unicorn/GDB call harness. |
 | `hardened-triage` | Run zero-LLM hardened/production binary triage (Go `.gopclntab`, Rust crates/panic/vtables, ELF `.eh_frame` & PE `.pdata`/`GuardCF` unwind tables, Mach-O ObjC/Swift 5+ metadata). |
 
 Run `angerona <command> --help` for the authoritative option set. Parser flags are
@@ -127,6 +127,19 @@ matches decompilation coverage. Zero/partial decompilation remains explicitly
 `ready_with_limitations`; corrupt or inconsistent evidence blocks every model call.
 Exact resume hashes required artifacts through workspace-relative `O_NOFOLLOW` traversal
 and rejects known size mismatches before reading file bodies.
+
+`full-re --resume-workspace` requires the original target path and bytes, the
+verified batch export and its receipt in the external audit ledger. A rejected
+resume exits with code 2. Linux and WSL provide the required runtime.
+
+`reconstruct` reports `whole_build_status` separately from bounded behavioral
+results. Whole-program comparison requires bubblewrap and util-linux prlimit.
+Defaults are 120 seconds for the suite, 20 seconds per process and 1 MiB per
+output stream. Resource-limited cases stay unevaluable.
+The CLI exits with code 2 for a partial build, behavioral divergence, or
+unevaluable whole-program cases. With `--no-behavior-verify`, exit 0 requires a
+strict whole-project link. Source-only corroboration of a finding carries the
+`EVIDENCE_CORROBORATED` verdict when it has an original address hint.
 
 `run` and `full-re` accept `--anchor-idl`; `audit-resume` accepts the same option for
 an IDL relocated since checkpoint creation. `ANGERONA_ANCHOR_IDL` is the environment

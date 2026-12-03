@@ -506,7 +506,8 @@ def test_whole_program_cli_diff_and_crash_rejection(tmp_path: Path) -> None:
     # Two identical crashes must NEVER be marked equivalent!
     cr = program_cli_diff(bc, bc, [{"args": []}])
     assert cr.equivalent is False
-    assert cr.status == "diverged"
+    assert cr.status == "unverifiable"
+    assert cr.cases_unevaluable == 1
 
 
 # =============================================================================
@@ -717,6 +718,10 @@ def test_reconstruct_binary_end_to_end_with_real_compile_structdiff_unicorn_and_
     res = reconstruct_binary(orig_stripped, rcfg, ai_client=_StubAI())  # type: ignore[arg-type]
 
     assert res.whole_project_compiled is True
+    assert res.whole_build_status == "strict_link_passed"
+    assert Path(res.rebuilt_binary).is_file()
+    assert res.whole_binary_structdiff["recompiled_binary"] == res.rebuilt_binary
+    assert not list(Path(res.project_dir).parent.glob(".repair-*"))
     assert Path(res.rebuilt_binary).is_file()
     assert res.whole_program_behavior["status"] == "equivalent"
     assert res.whole_program_behavior["equivalent"] is True

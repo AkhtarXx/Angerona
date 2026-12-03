@@ -17,8 +17,8 @@ Synthesizes verified techniques from global reverse-engineering research labs:
     candidate ranking (Compile -> Behavioral Equivalence -> Structural Diff -> R2I
     Readability) so prettier rewrites can NEVER outrank semantically faithful code.
   - **DeGPT MSSC Semantic Guard** (IIE-CAS, NDSS '24) for **SK²Decompile** (SUSTech
-    + HKPolyU, ICLR '26) Phase-2 AST-locked renaming: verifies invariant external
-    API calls, numeric constants, string literals, and control-flow structure.
+    + HKPolyU, ICLR '26) Phase-2 naming: checks token order and consistent identifier
+    substitutions before further independent behavioral comparison.
 """
 
 from __future__ import annotations
@@ -655,13 +655,12 @@ class MSSCReport:
 
 def _extract_mssc_signature(code: str) -> dict[str, Counter[Any]]:
     """Extract invariant semantic multiset signatures from a C function snippet."""
-    no_comments = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", code or "")
     strings: Counter[str] = Counter()
     numbers: Counter[int] = Counter()
     cf_counts: Counter[str] = Counter()
     calls: Counter[str] = Counter()
 
-    tokens = _TOKEN_RE.findall(no_comments)
+    tokens = [token for token in _TOKEN_RE.findall(code or "") if not token.startswith(("//", "/*"))]
     for idx, tok in enumerate(tokens):
         if tok.startswith("//") or tok.startswith("/*"):
             continue
@@ -712,6 +711,38 @@ def _extract_mssc_signature(code: str) -> dict[str, Counter[Any]]:
     }
 
 
+def _consistent_cosmetic_tokens(before: str, after: str) -> bool:
+    """Screen out changes to operators, structure, literals and external names."""
+    lexer = re.compile(_TOKEN_RE.pattern + r"|[^\s]")
+
+    def tokens(code: str) -> list[str]:
+        return [part for part in lexer.findall(code) if not part.startswith(("//", "/*"))]
+
+    original, modified = tokens(before), tokens(after)
+    if len(original) != len(modified) or "#" in original or "#" in modified:
+        return False
+
+    identifier = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+    forward: dict[str, str] = {}
+    reverse: dict[str, str] = {}
+    for index, (left, right) in enumerate(zip(original, modified, strict=True)):
+        previous = original[index - 1] if index else ""
+        following = original[index + 1] if index + 1 < len(original) else ""
+        renameable = (
+            identifier.fullmatch(left) and identifier.fullmatch(right)
+            and left not in _C_KEYWORDS and right not in _C_KEYWORDS
+            and previous not in {".", "->", "struct", "union", "enum", "goto"}
+            and following not in {"(", ":"}
+        )
+        if not renameable:
+            if left != right:
+                return False
+            continue
+        if forward.setdefault(left, right) != right or reverse.setdefault(right, left) != left:
+            return False
+    return True
+
+
 def mssc_semantic_check(skeleton_code: str, skinned_code: str) -> MSSCReport:
     """Verify that a Phase-2 naming/cosmetic edit preserved MSSC invariants.
 
@@ -743,6 +774,9 @@ def mssc_semantic_check(skeleton_code: str, skinned_code: str) -> MSSCReport:
         missing_c = dict(sig_a["calls"] - sig_b["calls"])
         added_c = dict(sig_b["calls"] - sig_a["calls"])
         diffs.append(f"function call multiset changed (missing={missing_c}, added={added_c})")
+
+    if not _consistent_cosmetic_tokens(skeleton_code, skinned_code):
+        diffs.append("token sequence or identifier usage changed beyond a consistent rename")
 
     return MSSCReport(
         preserved=(len(diffs) == 0),

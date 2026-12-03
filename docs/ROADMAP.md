@@ -8,7 +8,8 @@ following are engineering frontiers, not current production claims:
   Lua, Python bytecode, and V8 Ignition.
 - Expand the benchmark matrix beyond Linux x86-64 ELF to PE, Mach-O, firmware,
   mobile packages, managed runtimes, and additional CPU architectures.
-- Add reproducible AI-agent report-quality evaluation with binary-backed oracles,
-  cost/latency accounting, and hallucination/error-rate metrics.
+- Run the paired reconstruction quality benchmark on an independently held-out
+  corpus against versioned baselines. Measure AI report quality separately
+  against binary-backed evidence and account for latency and cost.
 - Validate privacy mode against a documented local gateway deployment and add
   operating-system-level network-isolation integration tests.

@@ -141,10 +141,11 @@ def test_queryx_dafl_and_project_ire_evidence_chain():
         ],
     )
     rep = validate_evidence_chain([fn])
-    assert rep.verified_count == 1
+    assert rep.verified_count == 0
+    assert rep.corroborated_count == 1
     assert rep.ungrounded_count == 1
     by_kind = {c.kind: c for c in rep.claims}
-    assert by_kind["buffer_overflow"].verdict == "EVIDENCE_VERIFIED"
+    assert by_kind["buffer_overflow"].verdict == "EVIDENCE_CORROBORATED"
     assert "queryx_dafl_corroborated" in by_kind["buffer_overflow"].evidence_anchors
     assert by_kind["command_injection"].verdict == "UNGROUNDED_CLAIM"
 

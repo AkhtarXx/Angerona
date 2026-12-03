@@ -15,11 +15,13 @@ entry point works for both the IDA and Ghidra backends.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import time
 import traceback
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -36,6 +38,7 @@ from ..models.checkpoint_db import CheckpointDB
 from ..models.cpp_recovery import CppRecoveryAgent
 from ..models.triage_profile import MultiSourceTriager
 from ..models.type_recovery import TypeRecoveryAgent
+from ..observability import ledger_for_workspace
 from ..workspace import RunWorkspace
 
 
@@ -49,6 +52,94 @@ DEFAULT_STAGES = [
     "sinks",
     "cpp",
 ]
+
+
+RESUME_RECEIPT = "raw/batch_resume.json"
+_RESUME_RECEIPT_ACTION = "batch_resume_receipt_published"
+_RESUME_ARTIFACTS = (
+    "code/all_decompiled.c",
+    "code/analysis.json",
+    "code/EXPORT_MANIFEST.json",
+    "code/EVIDENCE_LEDGER.json",
+    "raw/analysis_graph.json",
+    "raw/security_slices.json",
+    "raw/batch_report.json",
+)
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def batch_resume_receipt(root: Path, binary: Path, engine: str) -> dict[str, Any]:
+    """Bind a completed deterministic run to the target and resume inputs."""
+    if engine not in {"ida", "ghidra"}:
+        raise ValueError("invalid engine in batch resume receipt")
+    def checked_path(relative: str) -> Path:
+        path = root / relative
+        if not path.is_relative_to(root) or path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"invalid resume artifact: {relative}")
+        return path
+
+    manifest_path = checked_path("code/EXPORT_MANIFEST.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list) or any(
+        not isinstance(file, str) or Path(file).is_absolute()
+        or Path(file).anchor or ".." in Path(file).parts for file in files
+    ):
+        raise ValueError("invalid batch export file list")
+    names = set(_RESUME_ARTIFACTS) | {f"code/{file}" for file in files}
+    artifacts = {name: _file_sha256(checked_path(name)) for name in sorted(names)}
+    return {
+        "schema": "angerona.batch-resume/v1",
+        "target_sha256": _file_sha256(binary),
+        "engine": engine,
+        "artifacts": artifacts,
+    }
+
+
+def _resume_receipt_digest(receipt: dict[str, Any]) -> str:
+    encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def write_batch_resume_receipt(root: Path, receipt: dict[str, Any]) -> Path:
+    event = ledger_for_workspace(root).emit(
+        component="batch", category="artifact", action=_RESUME_RECEIPT_ACTION,
+        attributes={"receipt_sha256": _resume_receipt_digest(receipt)},
+    )
+    path = root / RESUME_RECEIPT
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump({"receipt": receipt, "event_sequence": event["sequence"]}, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
+
+def verify_batch_resume_authority(root: Path, receipt: dict[str, Any], sequence: int) -> None:
+    if type(sequence) is not int or sequence < 1:
+        raise ValueError("invalid resume receipt event sequence")
+    ledger = ledger_for_workspace(root)
+    ledger.verify()
+    rows = ledger.events(since=sequence - 1, limit=1)
+    if not rows:
+        raise ValueError("resume receipt has no authoritative event")
+    event = rows[0]
+    if (
+        event["sequence"] != sequence
+        or event["component"] != "batch"
+        or event["action"] != _RESUME_RECEIPT_ACTION
+        or event["trust"] != "trusted_host"
+        or event["attributes"] != {"receipt_sha256": _resume_receipt_digest(receipt)}
+    ):
+        raise ValueError("resume receipt differs from the authoritative event")
 
 
 @dataclass
@@ -271,6 +362,9 @@ class BatchSpine:
         if not binary_path.is_file():
             raise FileNotFoundError(f"Binary not found: {binary_path}")
 
+        target_sha256 = _file_sha256(binary_path)
+        summary["target_sha256"] = target_sha256
+
         # Workspace setup.
         runs_dir = (
             Path(spec.output_dir).expanduser().resolve()
@@ -373,6 +467,7 @@ class BatchSpine:
                 log = self._run_stage("cpp", lambda: self._stage_cpp(spec, artifacts))
                 stage_logs.append(log)
 
+        final_checkpoint_ok = False
         # --- checkpoint: final run checkpoint --------------------------------
         if self._checkpoint_db is not None:
             try:
@@ -383,6 +478,7 @@ class BatchSpine:
                 )
                 self._workspace.trace("checkpoint.final", checkpoint_id=ckpt.id)
                 artifacts["final_checkpoint"] = str(self._workspace.checkpoint_db_path)
+                final_checkpoint_ok = True
             except Exception as exc:  # noqa: BLE001
                 self._workspace.trace("checkpoint.final.error", error=str(exc))
                 self._logger.exception("Failed to create final checkpoint")
@@ -390,7 +486,8 @@ class BatchSpine:
         # Return code: success only when all requested stages completed ok.
         requested_logs = [log for log in stage_logs if log.get("stage") in set(spec.stages)]
         failed = [log for log in requested_logs if log.get("status") != "ok"]
-        return_code = 0 if not failed else 1
+        return_code = 0 if not failed and final_checkpoint_ok else 1
+        summary["final_checkpoint_ok"] = final_checkpoint_ok
 
         duration = round(time.monotonic() - overall_start, 3)
         summary.update(
@@ -411,6 +508,18 @@ class BatchSpine:
         report_path = self._workspace.raw_dir / "batch_report.json"
         self._save_json(report_path, report)
         artifacts["batch_report"] = str(report_path)
+
+        if return_code == 0 and {"analyze", "graph", "sinks"} <= set(spec.stages):
+            try:
+                receipt = batch_resume_receipt(self._workspace.root, binary_path, spec.engine)
+                if receipt["target_sha256"] != target_sha256:
+                    raise ValueError("target changed while the deterministic pipeline was running")
+                receipt_path = write_batch_resume_receipt(self._workspace.root, receipt)
+                artifacts["resume_receipt"] = str(receipt_path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return_code = 1
+                summary["resume_receipt_error"] = str(exc)
+                self._save_json(report_path, report)
 
         self._workspace.finish(
             converged=(return_code == 0),

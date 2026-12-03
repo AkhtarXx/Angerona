@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install native test tools
-        run: sudo apt-get update && sudo apt-get install -y gcc clang llvm lld bubblewrap gdb qemu-user
+        run: sudo apt-get update && sudo apt-get install -y gcc clang llvm lld bubblewrap gdb qemu-user util-linux
       - name: Prepare cgroup delegation and Docker sandbox
         run: |
           sudo loginctl enable-linger root
@@ -51,6 +51,14 @@ jobs:
         with:
           name: backend-${{ matrix.python-version }}
           path: backend.xml
+      - name: Run paired quality controls
+        if: matrix.python-version == '3.11'
+        run: sudo "$PWD/.venv/bin/python" -m benchmarks.reconstruction_bench.smoke_quality --output "$RUNNER_TEMP/angerona-quality"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.python-version == '3.11'
+        with:
+          name: reconstruction-quality-controls
+          path: ${{ runner.temp }}/angerona-quality/*.json
 
   package:
     runs-on: ubuntu-latest

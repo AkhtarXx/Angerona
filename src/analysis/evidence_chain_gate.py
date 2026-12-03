@@ -333,15 +333,10 @@ class EvidenceChainReport:
 
 
 def validate_evidence_chain(functions: list[Any]) -> EvidenceChainReport:
-    """Validate every LLM-reported security note against machine-checkable evidence (`Project Ire`).
+    """Corroborate notes within reconstructed C.
 
-    Each claim MUST ground to:
-      1. Exact original binary VA (`original_address > 0`)
-      2. Concrete reconstructed code snippet / sink token present in the actual C body
-      3. Corroboration by deterministic `QueryX` AST sink slice OR verified Trust Badge
-         (`VERIFIED` / `BEHAVIORALLY_VERIFIED` / `STRUCTURALLY_VERIFIED`).
-    Any claim whose `line_hint` or referenced API/token does NOT exist in the function
-    code is downgraded to ``UNGROUNDED_CLAIM`` so researchers never chase hallucinations.
+    Original addresses and function badges are provenance hints. The inputs to
+    this check contain no independent original-binary evidence for individual claims.
     """
     all_claims: list[ValidatedClaim] = []
     all_qx: list[QueryXMatch] = []
@@ -421,9 +416,7 @@ def validate_evidence_chain(functions: list[Any]) -> EvidenceChainReport:
                     code_grounded = True
                     anchors.append("literal_constant_grounded")
 
-            if code_grounded and (qx_match or verified_badge):
-                verdict = "EVIDENCE_VERIFIED"
-            elif code_grounded:
+            if addr > 0 and code_grounded:
                 verdict = "EVIDENCE_CORROBORATED"
             else:
                 verdict = "UNGROUNDED_CLAIM"
@@ -442,7 +435,7 @@ def validate_evidence_chain(functions: list[Any]) -> EvidenceChainReport:
             )
 
     return EvidenceChainReport(
-        verified_count=sum(1 for c in all_claims if c.verdict == "EVIDENCE_VERIFIED"),
+        verified_count=0,
         corroborated_count=sum(1 for c in all_claims if c.verdict == "EVIDENCE_CORROBORATED"),
         ungrounded_count=sum(1 for c in all_claims if c.verdict == "UNGROUNDED_CLAIM"),
         claims=all_claims,

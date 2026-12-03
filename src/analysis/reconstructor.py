@@ -35,7 +35,7 @@ import shutil
 import tempfile
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -50,6 +50,7 @@ from ..agents.cloudflare_ai import (
 )
 from ..config import load_config
 from ..engines import make_engine
+from ..subprocess_observability import atomic_publish_directory
 from ..workspace import RunWorkspace
 from .binary_bequiv import BinaryEquivalenceResult, program_cli_diff, verify_function_behavior
 from .binary_globals import (
@@ -61,6 +62,7 @@ from .binary_globals import (
 from .cf_mba_simplifier import run_cf_mba_simplification
 from .compiler_matcher import (
     BuildCandidate,
+    CompileOutcome,
     CompileOutcome,
     DetectedBuildProfile,
     candidate_profiles,
@@ -289,6 +291,7 @@ class ReconstructionProjectResult:
     build_profile: dict[str, Any]
     functions: list[ReconstructedFunction] = field(default_factory=list)
     whole_project_compiled: bool = False
+    whole_build_status: str = "not_run"
     rebuilt_binary: str = ""
     whole_binary_structdiff: dict[str, Any] = field(default_factory=dict)
     whole_program_behavior: dict[str, Any] = field(default_factory=dict)
@@ -308,6 +311,7 @@ class ReconstructionProjectResult:
             "build_profile": self.build_profile,
             "summary_metrics": self.summary_metrics,
             "whole_project_compiled": self.whole_project_compiled,
+            "whole_build_status": self.whole_build_status,
             "rebuilt_binary": self.rebuilt_binary,
             "whole_binary_structdiff": self.whole_binary_structdiff,
             "whole_program_behavior": self.whole_program_behavior,
@@ -974,16 +978,16 @@ def _render_project_readme(result: ReconstructionProjectResult) -> str:
         f"- **DEFLATE-D Token Savings:** `{m.get('deflate_avg_saved_pct', 0.0):.1f}%` avg",
         f"- **Recovered Structs (TypeFlow/RecStruct):** `{m.get('recovered_structs_count', 0)}`",
         f"- **SymDec Symbolic Seeds Tested:** `{m.get('symbolic_seeds_total', 0)}`",
-        f"- **Behavioral Equivalence (Function-Level):** `{m.get('behavior_equivalent_count', 0)}/{m.get('behavior_evaluated_count', 0)}` verified against original binary",
-        f"- **Whole-Project Build:** `{'PASS' if result.whole_project_compiled else 'FAIL'}`",
+        f"- **Behavioral Test Matches (Function-Level):** `{m.get('behavior_equivalent_count', 0)}/{m.get('behavior_evaluated_count', 0)}` verified against original binary",
+        f"- **Whole-Project Build:** `{result.whole_build_status}`",
         f"- **Whole-Program CLI Behavioral Match:** `{result.whole_program_behavior.get('status', 'not_run')}`",
         "",
         "## Trust Badge Legend",
         "",
         "| Badge | Meaning |",
         "| --- | --- |",
-        "| `VERIFIED` | Compiles + High Compiled-Binary Structural Match + Behavioral Match vs. Original Binary |",
-        "| `BEHAVIORALLY_VERIFIED` | Compiles + Behavioral Match vs. Original Binary (moderate structural score) |",
+        "| `VERIFIED` | Compiles + High Compiled-Binary Structural Match + Declared Test Suite Matches Original Binary |",
+        "| `BEHAVIORALLY_VERIFIED` | Compiles + Declared Test Suite Matches Original Binary (moderate structural score) |",
         "| `STRUCTURALLY_VERIFIED` | Compiles + High Compiled-Binary Structural Match (behavior requires OS/external side effects) |",
         "| `PARTIAL` | Compiles cleanly with moderate similarity; verify edge cases against raw decompilation |",
         "| `DRAFT` | Unverified draft — double-check against raw IDA/Ghidra output |",
@@ -1463,9 +1467,6 @@ def reconstruct_binary(
                             cached_sym_seeds = list(sym_res.seeds)
                         extra_vecs.extend(cached_sym_seeds)
                         sym_seed_count = len(cached_sym_seeds)
-                    ai_vecs = parsed_obj.get("test_vectors")
-                    if isinstance(ai_vecs, list):
-                        extra_vecs.extend(ai_vecs)
                     behav_res = verify_function_behavior(
                         bp,
                         win_compile.output_binary,
@@ -1718,12 +1719,10 @@ def reconstruct_binary(
             except Exception as exc:
                 ws.log("reconstruct", f"DDPF fallback skipped for {orig_name}: {exc}")
 
-        # SK2Decompile Phase-2 AST/MSSC-Locked Skinning Pass (ICLR '26 + DeGPT NDSS '24):
-        # Optional cosmetic readability pass strictly gated on MSSC semantic invariants
-        # AND zero accuracy/behavioral regression.
-        if rcfg.two_phase_skin and best_record.compiled and best_record.r2i_score < 0.72:
+        # SK2Decompile-inspired naming pass with token checks and binary-backed retesting.
+        if rcfg.two_phase_skin and best_record.behavioral_equivalent and best_record.r2i_score < 0.72:
             skin_prompt = (
-                f"PHASE-2 READABILITY SKINNING (AST/MSSC-LOCKED) — The verified C function `{best_record.clean_name}` "
+                f"PHASE-2 IDENTIFIER NAMING — The verified C function `{best_record.clean_name}` "
                 f"already compiles and passes verification, but still has readability artifacts (R2I={best_record.r2i_score:.2f}). "
                 f"Rename ONLY meaningless local variables/parameters (`uVar1`, `param_1`, `local_*`, `v1`, `a1`) to clear "
                 f"descriptive snake_case names and add concise explanatory comments. "
@@ -1766,7 +1765,7 @@ def reconstruct_binary(
                             model_used_name=sk_resp.model,
                             skin_applied=True,
                         )
-                        if sk_rank >= best_rank and sk_rec.r2i_score > best_record.r2i_score:
+                        if sk_rec.behavioral_equivalent and sk_rank >= best_rank and sk_rec.r2i_score > best_record.r2i_score:
                             best_rank = sk_rank
                             best_record = sk_rec
                             best_stage_file = sk_src
@@ -1806,19 +1805,20 @@ def reconstruct_binary(
     win_cc = compiler_votes[0][0] if compiler_votes else ("clang" if build_profile.compiler_family == "clang" else "gcc")
     win_flags = compiler_votes[0][1] if compiler_votes else ["-O1", "-g", "-fno-stack-protector"]
 
-    _header_path, written_sources = _assemble_and_write_project(
-        project_dir,
+    assembly_options = dict(
         target_binary=bp,
         target_sha=target_sha,
         engine=rcfg.engine,
         build_profile=build_profile,
         header_state=header_state,
-        reconstructed=reconstructed,
         winning_compiler=win_cc,
         winning_flags=win_flags,
         typeflow_result=typeflow_result,
         module_clustering=rcfg.module_clustering,
         globals_c_source=globals_res.globals_c,
+    )
+    _header_path, written_sources = _assemble_and_write_project(
+        project_dir, reconstructed=reconstructed, **assembly_options,
     )
 
     # Step 6: Full whole-project compilation + whole-binary StructDiff + whole-program CLI behavioral test!
@@ -1831,24 +1831,21 @@ def reconstruct_binary(
         label=f"{win_cc} whole-project",
         compiler_family=build_profile.compiler_family,
     )
-    whole_outcome = compile_with_candidate(
-        written_sources,
-        rebuilt_bin,
-        whole_cand,
-        include_dirs=[project_dir / "include"],
-        tolerant_link=not has_main_fn,
-        auto_main=not has_main_fn,
-    )
-    if not whole_outcome.ok and has_main_fn:
-        # Fallback to tolerant link if external non-libc runtime symbols exist
+    if has_main_fn:
         whole_outcome = compile_with_candidate(
             written_sources,
             rebuilt_bin,
             whole_cand,
             include_dirs=[project_dir / "include"],
-            tolerant_link=True,
+            tolerant_link=False,
             auto_main=False,
         )
+        whole_build_status = "strict_link_passed" if whole_outcome.ok else "strict_link_failed"
+    else:
+        whole_outcome = CompileOutcome(
+            ok=False, candidate=whole_cand, stderr="No program entry point was reconstructed"
+        )
+        whole_build_status = "no_entrypoint"
 
     whole_structdiff: dict[str, Any] = {}
     whole_cli_behav: dict[str, Any] = {"status": "not_run", "equivalent": False}
@@ -1918,78 +1915,44 @@ def reconstruct_binary(
                         rep_parsed = {"code": extract_code_block(rep_resp.content)}
                     repaired_code = _strip_leading_includes_and_dupes(str(rep_parsed.get("code") or ""))
                     if repaired_code and re.search(r"\bint\s+main\s*\(", repaired_code):
-                        saved_code = main_fn_obj.code
-                        main_fn_obj.code = repaired_code
-                        _hp2, ws2 = _assemble_and_write_project(
-                            project_dir,
-                            target_binary=bp,
-                            target_sha=target_sha,
-                            engine=rcfg.engine,
-                            build_profile=build_profile,
-                            header_state=header_state,
-                            reconstructed=reconstructed,
-                            winning_compiler=win_cc,
-                            winning_flags=win_flags,
-                            typeflow_result=typeflow_result,
-                            module_clustering=rcfg.module_clustering,
-                            globals_c_source=globals_res.globals_c,
+                        candidate_main = replace(
+                            main_fn_obj, code=repaired_code, structural_verified=False,
+                            structural_score=0.0, rounds_used=main_fn_obj.rounds_used + 1,
                         )
-                        re_out = compile_with_candidate(
-                            ws2,
-                            rebuilt_bin,
-                            whole_cand,
-                            include_dirs=[project_dir / "include"],
-                            tolerant_link=False,
-                            auto_main=False,
-                        )
-                        if re_out.ok and re_out.output_binary:
-                            re_cli = program_cli_diff(bp, re_out.output_binary, cases, timeout=20)
-                            if re_cli.equivalent or re_cli.cases_passed > cli_res.cases_passed:
-                                cli_res = re_cli
-                                whole_outcome = re_out
-                                written_sources = ws2
-                                main_fn_obj.rounds_used += 1
-                                whole_structdiff = diff_binaries(
-                                    bp,
-                                    re_out.output_binary,
-                                    engine_functions=ordered_funcs,
-                                    name_map=name_map,
-                                    threshold=rcfg.structural_threshold,
-                                )
-                                ws.log("reconstruct", f"CLI repair improved main(): {re_cli.cases_passed}/{re_cli.cases_total} ({re_cli.status})")
-                            else:
-                                # Keep previous stronger main if repair did not improve
-                                main_fn_obj.code = saved_code
-                                _assemble_and_write_project(
-                                    project_dir,
-                                    target_binary=bp,
-                                    target_sha=target_sha,
-                                    engine=rcfg.engine,
-                                    build_profile=build_profile,
-                                    header_state=header_state,
-                                    reconstructed=reconstructed,
-                                    winning_compiler=win_cc,
-                                    winning_flags=win_flags,
-                                    typeflow_result=typeflow_result,
-                                    module_clustering=rcfg.module_clustering,
-                                    globals_c_source=globals_res.globals_c,
-                                )
-                        else:
-                            main_fn_obj.code = saved_code
-                            _assemble_and_write_project(
-                                project_dir,
-                                target_binary=bp,
-                                target_sha=target_sha,
-                                engine=rcfg.engine,
-                                build_profile=build_profile,
-                                header_state=header_state,
-                                reconstructed=reconstructed,
-                                winning_compiler=win_cc,
-                                winning_flags=win_flags,
-                                typeflow_result=typeflow_result,
-                                module_clustering=rcfg.module_clustering,
-                                globals_c_source=globals_res.globals_c,
+                        candidate_functions = [
+                            replace(fn) if fn is not main_fn_obj else candidate_main
+                            for fn in reconstructed
+                        ]
+                        with tempfile.TemporaryDirectory(prefix=".repair-", dir=project_dir.parent) as staging:
+                            candidate_project = Path(staging)
+                            _, candidate_sources = _assemble_and_write_project(
+                                candidate_project, reconstructed=candidate_functions, **assembly_options,
                             )
+                            candidate_binary = candidate_project / "build" / rebuilt_bin.name
+                            re_out = compile_with_candidate(
+                                candidate_sources, candidate_binary, whole_cand,
+                                include_dirs=[candidate_project / "include"],
+                                tolerant_link=False, auto_main=False,
+                            )
+                            if re_out.ok and re_out.output_binary:
+                                re_cli = program_cli_diff(bp, re_out.output_binary, cases, timeout=20)
+                                if re_cli.equivalent:
+                                    repaired_structdiff = diff_binaries(
+                                        bp, re_out.output_binary, engine_functions=ordered_funcs,
+                                        name_map=name_map, threshold=rcfg.structural_threshold,
+                                    )
+                                    atomic_publish_directory(candidate_project, project_dir)
+                                    written_sources = [
+                                        project_dir / path.relative_to(candidate_project)
+                                        for path in candidate_sources
+                                    ]
+                                    re_out.output_binary = rebuilt_bin
+                                    repaired_structdiff["recompiled_binary"] = str(rebuilt_bin)
+                                    reconstructed = candidate_functions
+                                    cli_res = re_cli
+                                    whole_outcome = re_out
+                                    whole_structdiff = repaired_structdiff
+                                    ws.log("reconstruct", "CLI repair matched every case in the repair suite")
                 except Exception as exc:
                     ws.log("reconstruct", f"Whole-program CLI repair skipped due to error: {exc}")
 
@@ -2097,12 +2060,14 @@ def reconstruct_binary(
         "ddpf_fallbacks_used": ddpf_n,
         "skin_passes_applied": skin_n,
         "evidence_chain_verified": evidence_report.verified_count,
+        "evidence_chain_corroborated": evidence_report.corroborated_count,
         "evidence_chain_ungrounded": evidence_report.ungrounded_count,
         "queryx_dafl_sink_hits": len(evidence_report.queryx_hits),
         "behavior_evaluated_count": len(behav_eval),
         "behavior_equivalent_count": behav_pass,
         "behavior_pass_rate": round(behav_pass / len(behav_eval), 4) if behav_eval else 0.0,
         "whole_project_compiled": whole_outcome.ok,
+        "whole_build_status": whole_build_status,
         "whole_program_behavior_equivalent": bool(whole_cli_behav.get("equivalent")),
         "badges": dict(sorted(badge_counts.items())),
         "total_security_notes": sum(len(f.security_notes) for f in reconstructed),
@@ -2117,6 +2082,7 @@ def reconstruct_binary(
         build_profile=build_profile.as_dict(),
         functions=reconstructed,
         whole_project_compiled=whole_outcome.ok,
+        whole_build_status=whole_build_status,
         rebuilt_binary=str(whole_outcome.output_binary) if whole_outcome.ok and whole_outcome.output_binary else "",
         whole_binary_structdiff=whole_structdiff,
         whole_program_behavior=whole_cli_behav,
@@ -2161,6 +2127,7 @@ def reconstruct_binary(
     guide_path = project_dir / "SECURITY_AUDIT_GUIDE.md"
     guide_path.write_text(audit_md, encoding="utf-8")
     result.security_audit_guide = str(guide_path)
+    result.duration_seconds = time.monotonic() - t_start
 
     # Re-write final README.md and RECONSTRUCTION_MAP.json with updated badges + whole-program metrics
     (project_dir / "README.md").write_text(_render_project_readme(result), encoding="utf-8")
@@ -2183,12 +2150,13 @@ def reconstruct_binary(
     (ws.docs_dir / "RECONSTRUCTION_README.md").write_text(_render_project_readme(result), encoding="utf-8")
     ws.update_findings(audit_md, max(1, rcfg.max_rounds))
     (ws.raw_dir / "reconstruction_report.json").write_text(json.dumps(result.as_dict(), indent=2), encoding="utf-8")
-    converged_ok = bool(whole_outcome.ok or compiled_n > 0)
+    converged_ok = whole_outcome.ok and (
+        not rcfg.verify_behavior or bool(whole_cli_behav.get("equivalent"))
+    )
     ws.finish(
         converged=converged_ok,
         rounds=max(1, rcfg.max_rounds),
         note=f"Reconstructed {total} functions ({compiled_n} compiled, avg StructDiff={avg_struct:.3f}, CLI={whole_cli_behav.get('status')})",
         status="completed" if converged_ok else "incomplete",
     )
-    result.duration_seconds = time.monotonic() - t_start
     return result

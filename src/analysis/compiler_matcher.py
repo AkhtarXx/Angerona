@@ -383,9 +383,12 @@ def _sandbox_wrap_compile(cmd: list[str], source_dirs: list[Path], out_dir: Path
     from . import sandbox
 
     if not sandbox.available():
-        return cmd
+        raise RuntimeError("bubblewrap is unavailable; sandboxed compilation was requested")
+    compiler = shutil.which(cmd[0])
+    if compiler is None:
+        raise RuntimeError(f"compiler unavailable: {cmd[0]}")
     ro_binds = sorted({d.resolve() for d in source_dirs if d.exists()})
-    return sandbox.wrap(cmd, writable_dirs=[out_dir.resolve()], readonly_binds=ro_binds)
+    return sandbox.wrap([str(Path(compiler).absolute()), *cmd[1:]], writable_dirs=[out_dir.resolve()], readonly_binds=ro_binds)
 
 
 def compile_with_candidate(
@@ -424,18 +427,20 @@ def compile_with_candidate(
         for inc in inc_paths:
             cmd.extend(["-I", str(inc)])
         cmd.extend(str(p) for p in compile_inputs)
-        cmd.extend(["-o", str(out_path)])
+        staged_output = stage / out_path.name
+        cmd.extend(["-o", str(staged_output)])
         if tolerant_link:
             cmd.append("-Wl,--unresolved-symbols=ignore-all")
 
-        final_cmd = (
-            _sandbox_wrap_compile(cmd, [p.parent for p in src_paths] + inc_paths, out_path.parent)
-            if use_sandbox
-            else cmd
-        )
         try:
+            final_cmd = (
+                _sandbox_wrap_compile(cmd, [p.parent for p in src_paths] + inc_paths, out_path.parent)
+                if use_sandbox
+                else cmd
+            )
             proc = observed_run(
                 final_cmd,
+                env={"PATH": os.defpath, "LC_ALL": "C"} if use_sandbox else None,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -444,7 +449,12 @@ def compile_with_candidate(
         except Exception as exc:
             return CompileOutcome(ok=False, candidate=candidate, stderr=str(exc), returncode=-1)
 
-        ok = proc.returncode == 0 and out_path.is_file()
+        ok = proc.returncode == 0 and staged_output.is_file()
+        if ok:
+            try:
+                staged_output.replace(out_path)
+            except OSError as exc:
+                return CompileOutcome(ok=False, candidate=candidate, stderr=str(exc), returncode=-1)
         return CompileOutcome(
             ok=ok,
             candidate=candidate,

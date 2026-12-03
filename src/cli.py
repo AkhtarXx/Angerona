@@ -26,6 +26,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path as _Path
 
@@ -1219,58 +1220,55 @@ def _resolve_resume_workspace(ns) -> tuple["RunWorkspace" | None, dict | None]:
 
     from .workspace import RunWorkspace
 
-    meta_path = workspace_root / "run.json"
-    meta: dict = {}
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if not isinstance(meta, dict):
-                meta = {}
-        except Exception:  # noqa: BLE001
-            meta = {}
+    from .orchestration.batch_spine import (
+        RESUME_RECEIPT, batch_resume_receipt, verify_batch_resume_authority,
+    )
 
-    binary_path = str(Path(ns.binary).expanduser().resolve())
-    meta_binary = str(meta.get("binary", ""))
-    if meta_binary and Path(meta_binary).expanduser().resolve() != Path(binary_path):
-        print(
-            f"error: resume workspace binary mismatch: workspace has {meta_binary}, command has {binary_path}",
-            file=sys.stderr,
-        )
-        return None, None
-
-    # A resumable workspace must have at least exported analysis artifacts from
-    # the deterministic phase; otherwise the AI pass cannot be meaningful.
-    missing_artifacts = [
-        "code/all_decompiled.c",
-        "raw/analysis_graph.json",
-        "raw/security_slices.json",
-    ]
-    missing = [
-        f for f in missing_artifacts
-        if not (workspace_root / f).is_file()
-    ]
-    if missing:
-        print(
-            f"error: resume workspace is incomplete (missing: {', '.join(missing)}). "
-            "Re-run full-re without --resume-workspace to recreate artifacts.",
-            file=sys.stderr,
-        )
+    binary_path = Path(ns.binary).expanduser().resolve()
+    try:
+        receipt_path = workspace_root / RESUME_RECEIPT
+        if receipt_path.resolve(strict=True) != receipt_path:
+            raise ValueError("resume receipt must be inside the workspace")
+        envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt = envelope.get("receipt") if isinstance(envelope, dict) else None
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid resume receipt")
+        engine = receipt.get("engine")
+        requested_engine = getattr(ns, "engine", None)
+        if requested_engine and requested_engine != engine:
+            raise ValueError("requested engine differs from the saved run")
+        expected = batch_resume_receipt(workspace_root, binary_path, engine)
+        if receipt.get("target_sha256") != expected["target_sha256"]:
+            raise ValueError("target bytes differ from the saved run")
+        if receipt != expected:
+            raise ValueError("resume artifacts differ from the saved run")
+        meta_path = workspace_root / "run.json"
+        if meta_path.resolve(strict=True) != meta_path:
+            raise ValueError("run metadata must be inside the workspace")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("engine") != engine:
+            raise ValueError("workspace metadata differs from the saved run")
+        if meta.get("binary") != str(binary_path):
+            raise ValueError("binary path differs from the saved run")
+        verify_batch_resume_authority(workspace_root, receipt, envelope.get("event_sequence"))
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
+        print(f"error: cannot resume {workspace_root}: {exc}", file=sys.stderr)
         return None, None
 
     routing = {
         "mode": "resume",
         "preferred_engine": "ida",
-        "selected_engine": str(meta.get("engine") or _resolve_engine(ns) or "ida"),
-        "final_engine": str(meta.get("engine") or _resolve_engine(ns) or "ida"),
+        "selected_engine": engine,
+        "final_engine": engine,
         "reason": "resuming existing workspace (deterministic phase already complete)",
         "fallback_used": False,
-        "attempts": [{"engine": str(meta.get("engine") or _resolve_engine(ns) or "ida"),
+        "attempts": [{"engine": engine,
                      "workspace": str(workspace_root)}],
     }
     workspace = RunWorkspace(
         root=workspace_root,
-        binary=binary_path,
-        meta=meta if isinstance(meta, dict) else {},
+        binary=str(binary_path),
+        meta=meta,
     )
     workspace.docs_dir.mkdir(parents=True, exist_ok=True)
     workspace.log(
@@ -1290,11 +1288,22 @@ def _resolve_resume_workspace(ns) -> tuple["RunWorkspace" | None, dict | None]:
 
 def _cmd_full_re(ns) -> int:
     from pathlib import Path
-    from .agents.orchestrator import Orchestrator
     from .workspace import RunWorkspace
+
+    if os.name == "nt":
+        message = "full-re requires a Linux runtime; run it under WSL or on Linux"
+        if getattr(ns, "json", False):
+            print(json.dumps({"error": message, "return_code": 2}))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
 
     workspace, resume = _resolve_resume_workspace(ns)
     if workspace is None:
+        if getattr(ns, "resume_workspace", None):
+            if getattr(ns, "json", False):
+                print(json.dumps({"error": "resume validation failed", "return_code": 2}))
+            return 2
         result, routing = _run_sota_batch(ns)
         workspace = RunWorkspace(
             root=Path(result.workspace),
@@ -1312,6 +1321,8 @@ def _cmd_full_re(ns) -> int:
 
     if getattr(ns, "no_ai", False) or result.return_code != 0:
         return _print_sota_batch_result(ns, result, routing)
+
+    from .agents.orchestrator import Orchestrator
 
     workspace_root = workspace.root
     engine = routing["final_engine"]
@@ -2875,16 +2886,19 @@ def _cmd_reconstruct(ns) -> int:
         print(json.dumps(result.as_dict(), indent=2))
     else:
         m = result.summary_metrics
-        print("\n=== Reconstruction Complete ===")
+        print("\n=== Reconstruction Results ===")
         print(f"Project dir    : {result.project_dir}")
         print(f"Audit guide    : {result.security_audit_guide}")
         print(f"Functions      : {m.get('total_functions', 0)} (compiled={m.get('compiled_count', 0)})")
         print(f"Avg StructDiff : {m.get('average_structural_score', 0.0):.3f}")
         print(f"Behavior match : {m.get('behavior_equivalent_count', 0)}/{m.get('behavior_evaluated_count', 0)}")
-        print(f"Whole build    : {'PASS' if result.whole_project_compiled else 'FAIL'}")
+        print(f"Whole build    : {result.whole_build_status}")
         print(f"CLI diff       : {result.whole_program_behavior.get('status', 'not_run')}")
         print(f"Trust badges   : {m.get('badges', {})}")
-    return 0 if (result.whole_project_compiled or result.summary_metrics.get("compiled_count", 0) > 0) else 2
+    passed = result.whole_project_compiled and (
+        ns.no_behavior_verify or bool(result.whole_program_behavior.get("equivalent"))
+    )
+    return 0 if passed else 2
 
 
 def _cmd_cf_models(ns) -> int:

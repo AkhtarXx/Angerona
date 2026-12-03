@@ -7,6 +7,49 @@ recorded scope. The portable
 SHA-256 hashes identifying the original local evidence files. Raw logs and
 workspaces are intentionally excluded from the review archive.
 
+## Harness hardening verification on 2026-12-02
+
+These checks used a Linux checkout of the working-tree changes and the
+provisioned Ghidra, GCC, Clang, Unicorn, GDB, and bubblewrap toolchain.
+
+| Check | Observed result |
+| --- | --- |
+| Focused Linux suite | 123 passed and 2 skipped. The skips were for a local sample and an existing Ghidra discovery check. |
+| Cosmetic edit check | One additional test passed. The guard kept a consistent rename and rejected arithmetic drift. |
+| Atomic repair publication | Two targeted checks passed after the publication change, including real recompilation and differential verification with a stub provider. |
+| Real deterministic Ghidra run | 8 of 8 stages passed on a benign compiled ELF. Resume accepted the unchanged run and rejected changed target bytes, an edited exported artifact, and a recomputed workspace receipt. |
+| Real differential checks | GCC and Clang at `-O0` and `-O2` each produced 3 matching cases and exposed 3 deliberately divergent arithmetic cases. |
+| Native Windows checks | Eight focused regressions passed. `full-re --no-ai --json` returned code 2 with Linux/WSL guidance. |
+
+The local receipt uses SHA-256 to bind the output to the target and the outside
+audit ledger. Behavior reports distinguish matching, divergent, and unevaluable
+cases, and whole-project build status requires a strict link. The benchmark
+withholds CLI cases from repair and runs them against the assembled artifact.
+The compiled arithmetic matrix measures the verifier on controlled pairs.
+A live comparison of reconstruction quality across model providers and both
+engines remains unmeasured.
+
+The design draws on artifact provenance, independent binary-versus-recompiled
+comparison, and held-out evaluation. [SLSA build provenance](https://slsa.dev/spec/v1.2/build-provenance),
+[D-Helix](https://www.usenix.org/conference/usenixsecurity24/presentation/zou),
+[LLM4Decompile](https://aclanthology.org/2024.emnlp-main.203/), and
+[Decompile-Bench](https://proceedings.neurips.cc/paper_files/paper/2025/hash/079cf13ae174c31f148207d94d213bdc-Abstract-Datasets_and_Benchmarks_Track.html).
+
+## Paired quality controls on 2026-12-02
+
+The [reconstruction benchmark](../benchmarks/reconstruction_bench/README.md)
+ran on GCC and Clang at `-O0` and `-O2`. The matching control reproduced
+24 of 24 input/output observations. The deliberately changed control
+matched 20 and diverged on four, one in each build variant. No cases were
+unevaluable. Separately, a real output-limit test verified that a capture
+limit produces an unevaluable case while retaining the other matching case.
+The focused Linux suite passed 52 tests.
+
+Replaying the saved JSON produced the identical comparison. It contains
+four variants of one independent project and holds the public smoke result
+outside the comparative release criteria. No independent comparison with
+current external decompilation baselines ran for this result.
+
 ## Recorded execution
 
 | Check | Result and scope |

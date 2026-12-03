@@ -14,6 +14,7 @@ requirements and are not all qualified.
 - [Review guide](REVIEW_GUIDE.md): suggested reading order and important boundaries.
 - [Architecture](docs/codebase/ARCHITECTURE.md): components, data flow and trust model.
 - [Verification](docs/VERIFICATION.md): actual results, environment and limitations.
+- [Reconstruction quality benchmark](benchmarks/reconstruction_bench/README.md) and comparative release criteria.
 - [Global RE Labs Research Compendium](docs/GLOBAL_RE_LABS_RESEARCH.md): country-by-country survey of AI/LLM decompilation & source-reconstruction research labs (2020–2026).
 - [Hardened, Encrypted, Obfuscated & Stripped Binary Research Compendium](docs/HARDENED_BINARY_RE_RESEARCH.md): country-wise & lab-wise survey of packing, runtime unpacking, string/payload decryption, crypto ID, anti-analysis tracing, CFF/MBA/VM deobfuscation, and stripped Go/Rust/C++/Mach-O/PE recovery (2020–2026).
 - [Sharing guide](docs/SHARING.md): produce a source-only archive without local data.
@@ -95,6 +96,11 @@ python -m src.web.server --host 127.0.0.1 --port 8765
 python -m src.mcp.server
 ```
 
+Run `full-re` under Linux or WSL. Resume uses a receipt issued by a successful
+deterministic run, with SHA-256 digests of the original binary and exported
+artifacts checked against the external audit ledger. Create a fresh deterministic
+run to resume workspaces created before receipts were introduced.
+
 Inspect the JSON report's stage status and artifact paths. A successful run means
 its requested stages completed; it does not mean every recovered function is
 correct. Android audit exit `3` explicitly denotes incomplete coverage.
@@ -135,7 +141,7 @@ Angerona's binary analysis, deobfuscation, and source reconstruction pipeline bu
 | **ALT4Decompile** (`arXiv:2509.14646`) & **ReF Decompile** (`arXiv:2502.12221`) | Y. Wang, B. Shen et al.; Y. Feng, W. Che et al. | Loop-hierarchy pre-structuring, backward vs. forward `goto` classification, magic-constant preservation, and callee signature injection | `src/analysis/decompile_prep.py` |
 | **ProMBA** (ACM CCS 2023 / TOSEM 2026), **SiMBA** (ACM CheckMATE 2022), **GAMBA** (IEEE EuroS&PW 2023), **MSiMBA** (`arXiv:2406.10016`), **MBA-Blast** (USENIX Security 2021) & **Xyntia / SMIR** (ACM CCS 2021 & 2025) | W. Lee, Y. Park et al.; B. Reichenwallner, P. Meerwald-Stadler; C. Skees; B. Liu, D. Xu, J. Ming et al.; G. Menguy, S. Bardin, V. Attias et al. | Exact subset-Möbius truth-table linear MBA simplification (`SiMBA`), bottom-up non-linear/semi-linear AST isolation (`GAMBA`/`MSiMBA`), black-box I/O synthesis (`Xyntia`/`SMIR`), Z3 formal bit-vector proofs, and fixpoint rewrite caching | `src/analysis/cf_mba_simplifier.py` |
 | **ALMOND** (ISSTA 2025), **Blazytko CFF Score**, **CaDeCFF** (Internetware 2022), **Baek & Lee** (IEEE TSE 2026), **Backward-Bounded DSE** (IEEE S&P 2017), **LOOP** (ACM CCS 2015), **LUCID** (FSE 2026), **Pushan** (`arXiv:2603.18355`) & **VMPredator** (`arXiv:2605.30902`) | X. Li, H. Yin; T. Blazytko; W. Dong, R. Chang; S. Baek, S. Lee; S. Bardin, R. David, J.-Y. Marion; J. Ming, D. Wu; X. Chen et al.; A. Sudhir, R. Wang, M. Schloegel; E.-S. Cho et al. | Zero-shot instruction-perplexity obfuscation triage, dominator-centrality CFF detection, selective state-variable un-flattening, backward-bounded Z3 opaque-predicate pruning, and VPC-sensitive constraint-free VM bytecode CFG unfolding | `src/analysis/hardened_deobf.py` |
-| **dewolf** (NDSS BAR 2023), **DREAM++** (IEEE S&P 2016), **rev.ng Combing** (ACM ASIACCS 2020) & **SAILR** (USENIX Security 2024) | S. Enders, K. Yakdan, E. Padilla; A. Gussoni, A. Di Federico, P. Fezzardi; Z. L. Basque, R. Wang, Y. Shoshitaishvili et al. | Assembly predicate simplification (`!(a == b)` -> `a != b`, etc.) and bounded tail-exit `goto` elimination preserving legitimate loop/complex control flow | `src/analysis/cf_mba_simplifier.py` |
+| **dewolf** (NDSS BAR 2023), **DREAM++** (IEEE S&P 2016), **rev.ng Combing** (ACM ASIACCS 2020) & **SAILR** (USENIX Security 2024) | S. Enders, K. Yakdan, E. Padilla; A. Gussoni, A. Di Federico, P. Fezzardi; Z. L. Basque, R. Wang, Y. Shoshitaishvili et al. | Local predicate simplification and bounded text-level tail-exit `goto` cleanup inspired by structuring research | `src/analysis/cf_mba_simplifier.py` |
 | **FidelityGPT** (NDSS 2026, `arXiv:2510.19615`) | Z. Zhou, X. Li, Y. Li et al. | Distortion-pattern RAG repair hints (magic-number division, `CONCAT`/`SUB`/IDA macros, scaled array indexing, jump tables) and dead variable-dependency pruning | `src/analysis/qbindiff_aligner.py` |
 
 ### Type, Struct, Class & Module Reconstruction
@@ -147,7 +153,7 @@ Angerona's binary analysis, deobfuscation, and source reconstruction pipeline bu
 | **SLaDe / Psyche-C** (IEEE/ACM CGO 2024, `arXiv:2305.12520`) | J. Armengol-Estapé, M. F. P. O'Boyle, C. Cummins | Compiler-driven type-stub closure synthesizing missing `typedef`/struct stubs from GCC/Clang diagnostics | `src/analysis/qbindiff_aligner.py` |
 | **CLASScanner** (ISSTA 2026) | J. Wang, C. Zhang et al. | Interprocedural C++ Object Flow Graph (`this`-pointer tracking) recovering non-polymorphic classes without RTTI or vtables | `src/analysis/qbindiff_aligner.py` |
 | **BinStruct** (ASE 2025) | Y. Zhang, Z. Xu, Y. Liu | Static call-graph, shared-struct, and domain-affinity clustering recovering coherent `.c`/`.h` project modules | `src/analysis/type_flow_unifier.py` |
-| **SK²Decompile** (ICLR 2026, `arXiv:2509.22114`), **LLM4Decompile** (EMNLP 2024), **DeGPT** (NDSS 2024), **DecLLM** (ISSTA 2025) & **CoDe-R** (IJCNN 2026) | H. Tan, Q. Luo, J. Li, Y. Zhang; P. Hu, R. Liang, K. Chen; W. K. Wong, S. Wang, Q. Tang; Q. Zhang, Z. Li | Two-phase Skeleton -> AST/MSSC-locked Skin renaming, Micro-Snippet Semantic Calculation (MSSC) guard, compiler/runtime repair loop, and Dynamic Dual-Path Fallback (`DDPF`) | `src/analysis/decompile_prep.py`, `src/analysis/reconstructor.py` |
+| [SK²Decompile](https://arxiv.org/abs/2509.22114) and [LLM4Decompile](https://aclanthology.org/2024.emnlp-main.203/) | H. Tan, W. Li, X. Tian et al. and H. Tan, Q. Luo, J. Li, Y. Zhang | Optional identifier naming screened by a token heuristic and behavioral retesting, plus separate build and re-execution results | `src/analysis/decompile_prep.py`, `src/analysis/reconstructor.py` |
 
 ### Equivalence Verification, Symbolic Feedback & Ranking
 
@@ -167,7 +173,7 @@ Angerona's binary analysis, deobfuscation, and source reconstruction pipeline bu
 | **FunProbe** (ESEC/FSE 2023), **SURI** (ASPLOS 2025) & **Kerberoid** (ACM CCS 2019 / EMSE 2023) | S. Kim, H. Kim, S. K. Cha; H. Kim et al. | Structural-hint function boundary reconciliation (`endbr64` Intel CET anchors, call targets, prologues) and `R2I`-guided IDA+Ghidra multi-decompiler stitching | `src/analysis/oss_controlblock_filter.py` |
 | **QBinDiff** (CAID / ComplexNetworks 2024) & **LENA** (IEEE TSE Oct 2026) | R. Cohen, R. David, R. Mori; M. Amouei, B. C. M. Fung | Damped belief-propagation call-graph Network Alignment and neutralized-assembly similarity across register/compiler shifts | `src/analysis/qbindiff_aligner.py` |
 | **CLAP** (ISSTA 2024, `arXiv:2402.16928`) & **BINREX** (USENIX Security 2026) | H. Wang, C. Zhang; Y. Liu, Y. Zhang et al. | Zero-shot algorithm idiom retrieval (FNV-1a, CRC32, TEA/XTEA, RC4, SHA-256, VM dispatchers) and verifiable read-only Ghidra/IDAPython query plan synthesis | `src/analysis/qbindiff_aligner.py` |
-| **Project Ire** (Black Hat USA 2025), **QueryX** (IEEE S&P 2023), **DAFL** (USENIX Security 2023) & **ATLANTIS** (`arXiv:2509.14589`) | Microsoft Research; H. Han, B. Pak, I. Yun; T. Kim, J. Choi, K. Heo, S. K. Cha; T. Kim et al. | Computable Evidence Chain grounding security claims to VAs/AST sinks/Trust Badges, ordered callback vulnerability queries with backward data-dependency slicing, and two-phase finding deduplication | `src/analysis/evidence_chain_gate.py`, `src/analysis/insitu_trace_verifier.py` |
+| **Project Ire** (Black Hat USA 2025), **QueryX** (IEEE S&P 2023), **DAFL** (USENIX Security 2023) & **ATLANTIS** (`arXiv:2509.14589`) | Microsoft Research; H. Han, B. Pak, I. Yun; T. Kim, J. Choi, K. Heo, S. K. Cha; T. Kim et al. | Reconstructed-source corroboration with address and function-quality hints, ordered callback queries with backward data-dependency slicing, and two-phase finding deduplication | `src/analysis/evidence_chain_gate.py`, `src/analysis/insitu_trace_verifier.py` |
 
 ### Hardened, Packed, Encrypted & Stripped Production Binaries
 

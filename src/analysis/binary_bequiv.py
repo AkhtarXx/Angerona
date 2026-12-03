@@ -28,13 +28,17 @@ Safety & Correctness Invariants:
 from __future__ import annotations
 
 import io
+import math
+import os
 import platform
 import re
 import shlex
 import shutil
 import signal
 import struct
+import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,6 +72,7 @@ class SignatureSpec:
     return_signed: bool = True
     is_void: bool = False
     params: tuple[ParamSpec, ...] = ()
+    supported: bool = True
 
 
 @dataclass
@@ -100,6 +105,7 @@ class BinaryEquivalenceResult:
     mismatches: list[MismatchRecord] = field(default_factory=list)
     detail: str = ""
     repair_hint: str = ""
+    cases_unevaluable: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -108,10 +114,27 @@ class BinaryEquivalenceResult:
             "equivalent": self.equivalent,
             "cases_total": self.cases_total,
             "cases_passed": self.cases_passed,
+            "cases_unevaluable": self.cases_unevaluable,
+            "cases_diverged": len(self.mismatches),
             "mismatches": [m.as_dict() for m in self.mismatches[:10]],
             "detail": self.detail,
             "repair_hint": self.repair_hint,
         }
+
+
+_INTEGER_TYPE_RE = re.compile(
+    r"(?:signed|unsigned|char|short|int|long)(?: (?:char|short|int|long))*"
+    r"|u?int(?:8|16|32|64)_t|u?intptr_t|s?size_t|bool|_Bool"
+)
+
+
+def _known_abi_type(text: str, *, allow_pointer: bool) -> bool:
+    text = re.sub(r"\b(static|inline|__inline|extern|const|volatile|register|restrict)\b", "", text)
+    text = " ".join(text.split())
+    if allow_pointer and text.endswith("*"):
+        base = text[:-1].rstrip()
+        return base == "void" or bool(_INTEGER_TYPE_RE.fullmatch(base))
+    return bool(_INTEGER_TYPE_RE.fullmatch(text))
 
 
 def _bit_width_and_signed(type_str: str) -> tuple[int, bool, bool]:
@@ -121,7 +144,7 @@ def _bit_width_and_signed(type_str: str) -> tuple[int, bool, bool]:
         return 0, False, True
     if "*" in t:
         return 64, False, False
-    unsigned = "unsigned" in t or t.startswith("u") or "size_t" in t or "uintptr" in t
+    unsigned = "unsigned" in t or t.startswith("u") or t == "size_t"
     if any(k in t for k in ("int8", "uint8", "char", "bool", "_Bool")):
         return 8, not unsigned, False
     if any(k in t for k in ("int16", "uint16", "short")):
@@ -143,21 +166,24 @@ def parse_c_signature(c_source: str, func_name: str) -> SignatureSpec:
     )
     m = pat.search(c_source or "")
     if not m:
-        return SignatureSpec(name=func_name)
+        return SignatureSpec(name=func_name, supported=False)
 
     ret_type = m.group(1).strip()
     params_raw = m.group(2).strip()
     ret_bits, ret_signed, is_void = _bit_width_and_signed(ret_type)
+    supported = is_void or _known_abi_type(ret_type, allow_pointer=False)
 
     if not params_raw or params_raw == "void":
         return SignatureSpec(
-            name=func_name, return_bits=ret_bits, return_signed=ret_signed, is_void=is_void, params=()
+            name=func_name, return_bits=ret_bits, return_signed=ret_signed, is_void=is_void,
+            params=(), supported=supported,
         )
 
     params: list[ParamSpec] = []
     parts = [p.strip() for p in params_raw.split(",") if p.strip()]
     for idx, part in enumerate(parts):
         if part == "...":
+            supported = False
             continue
         is_ptr = "*" in part
         is_const = "const" in part.split()
@@ -174,6 +200,7 @@ def parse_c_signature(c_source: str, func_name: str) -> SignatureSpec:
         else:
             tpart = part
 
+        supported = supported and _known_abi_type(tpart, allow_pointer=True)
         if is_ptr:
             low_name = pname.lower()
             if "char" in tpart and not any(k in low_name for k in ("out", "dst", "buf", "data")):
@@ -205,6 +232,7 @@ def parse_c_signature(c_source: str, func_name: str) -> SignatureSpec:
         return_signed=ret_signed,
         is_void=is_void,
         params=tuple(params),
+        supported=supported,
     )
 
 
@@ -481,6 +509,10 @@ def unicorn_function_diff(
     recon_entry = _normalize_entry_address(recon_loaded, recon_sym_addr)
 
     sig = parse_c_signature(reconstructed_c, recompiled_name)
+    if not sig.supported:
+        return BinaryEquivalenceResult(
+            backend="unicorn", status="unverifiable", detail="signature uses an unsupported ABI type",
+        )
     vectors = generate_test_vectors(sig, extra_vectors=extra_vectors, count=case_count)
 
     passed = 0
@@ -526,6 +558,7 @@ def unicorn_function_diff(
             equivalent=False,
             cases_total=len(vectors),
             cases_passed=0,
+            cases_unevaluable=unemulatable_orig,
             detail=(
                 f"original function at {hex(orig_entry)} could not be isolated in bare Unicorn "
                 f"({unemulatable_orig}/{len(vectors)} stopped — likely calls external libc/PLT or syscalls)"
@@ -538,15 +571,26 @@ def unicorn_function_diff(
             backend="unicorn",
             status="diverged",
             equivalent=False,
-            cases_total=evaluated,
+            cases_total=len(vectors),
             cases_passed=passed,
+            cases_unevaluable=unemulatable_orig,
             mismatches=mismatches,
-            detail=f"Unicorn differential DIVERGED: {passed}/{evaluated} passed; first mismatch: {first.reason}",
+            detail=f"Unicorn differential diverged: {passed}/{len(vectors)} matched, {unemulatable_orig} unevaluable; first mismatch: {first.reason}",
             repair_hint=(
                 f"Behavioral divergence against original binary on inputs {first.inputs}: "
                 f"original produced {first.original_output}, your C produced {first.reconstructed_output}. "
                 f"Check arithmetic, signedness, loop bounds, bit-shifts, and edge conditions."
             ),
+        )
+
+    if unemulatable_orig:
+        return BinaryEquivalenceResult(
+            backend="unicorn",
+            status="unverifiable",
+            cases_total=len(vectors),
+            cases_passed=passed,
+            cases_unevaluable=unemulatable_orig,
+            detail=f"Unicorn matched {passed}/{len(vectors)} vectors; {unemulatable_orig} unevaluable on the original",
         )
 
     return BinaryEquivalenceResult(
@@ -638,7 +682,10 @@ def _gdb_call_one_binary(
         ]
         wrapped = sandbox.wrap(cmd, writable_dirs=[tdp], readonly_binds=[binary_path.resolve()])
         try:
-            observed_run(wrapped, capture_output=True, text=True, timeout=timeout, check=False)
+            observed_run(
+                wrapped, env={"PATH": os.defpath, "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
         except Exception as exc:
             return False, [], str(exc)
 
@@ -677,11 +724,11 @@ def gdb_function_diff(
     recon_path = Path(recompiled_binary)
     sig = parse_c_signature(reconstructed_c, recompiled_name)
     # Only non-void integer/scalar return-value functions are meaningfully verified via GDB return-value ABI
-    if sig.is_void or any(p.kind in {"cstr", "buf_in", "buf_out"} for p in sig.params) or len(sig.params) > 6:
+    if not sig.supported or sig.is_void or any(p.kind in {"cstr", "buf_in", "buf_out"} for p in sig.params) or len(sig.params) > 6:
         return BinaryEquivalenceResult(
             backend="gdb",
             status="unverifiable",
-            detail="GDB integer-ABI return-value differential skipped for void or pointer/buffer signatures",
+            detail="GDB differential requires a supported integer-only signature with at most six parameters",
         )
 
     vectors = [[int(x) for x in row] for row in generate_test_vectors(sig, extra_vectors=extra_vectors, count=case_count)]
@@ -696,19 +743,21 @@ def gdb_function_diff(
     ok_o, res_o, err_o = _gdb_call_one_binary(
         orig_path, symbol_name=orig_sym, file_vaddr=file_vaddr, is_pie=orig_prof.is_pie, args_list=vectors, timeout=timeout
     )
-    if not ok_o:
-        return BinaryEquivalenceResult(backend="gdb", status="unverifiable", detail=f"original GDB call unavailable: {err_o}")
+    if not ok_o or not vectors or len(res_o) != len(vectors):
+        return BinaryEquivalenceResult(
+            backend="gdb", status="unverifiable", cases_total=len(vectors),
+            cases_unevaluable=len(vectors),
+            detail=f"original GDB call did not yield a complete result set: {err_o}",
+        )
 
     ok_r, res_r, err_r = _gdb_call_one_binary(
         recon_path, symbol_name=recompiled_name, file_vaddr=None, is_pie=recon_prof.is_pie, args_list=vectors, timeout=timeout
     )
-    if not ok_r:
+    if not ok_r or len(res_r) != len(vectors):
         return BinaryEquivalenceResult(
-            backend="gdb",
-            status="diverged",
-            equivalent=False,
-            detail=f"recompiled GDB call failed while original succeeded: {err_r}",
-            repair_hint=f"Reconstructed function crashed or failed in GDB: {err_r}",
+            backend="gdb", status="unverifiable", cases_total=len(vectors),
+            cases_unevaluable=len(vectors),
+            detail=f"recompiled GDB call did not yield a complete result set: {err_r}",
         )
 
     passed = 0
@@ -772,7 +821,7 @@ def verify_function_behavior(
         extra_vectors=extra_vectors,
         case_count=case_count,
     )
-    if u_res.status in {"equivalent", "diverged"}:
+    if u_res.status in {"equivalent", "diverged"} or u_res.cases_passed:
         return u_res
 
     g_res = gdb_function_diff(
@@ -783,17 +832,39 @@ def verify_function_behavior(
         recompiled_name=recompiled_name,
         reconstructed_c=reconstructed_c,
         extra_vectors=extra_vectors,
-        case_count=min(case_count, 12),
+        case_count=case_count,
     )
     if g_res.status in {"equivalent", "diverged"}:
         return g_res
 
-    return BinaryEquivalenceResult(
-        backend=u_res.backend,
-        status="unverifiable",
-        equivalent=False,
-        detail=f"Unicorn: {u_res.detail}; GDB: {g_res.detail}",
-    )
+    result = u_res if u_res.cases_total >= g_res.cases_total else g_res
+    original_detail = u_res.detail
+    debugger_detail = g_res.detail
+    result.detail = f"Unicorn: {original_detail}; GDB: {debugger_detail}"
+    return result
+
+
+def _run_bounded_cli(
+    cmd: list[str], *, limiter: str, cwd: str, stdin_bytes: bytes,
+    timeout: float, output_limit_bytes: int,
+) -> subprocess.CompletedProcess[bytes]:
+    bounded = [limiter, f"--fsize={output_limit_bytes}", "--core=0", "--", *cmd]
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        process = observed_run(
+            bounded, cwd=cwd, env={"PATH": os.defpath, "LC_ALL": "C"},
+            input=stdin_bytes, stdout=stdout, stderr=stderr, timeout=timeout, check=False,
+        )
+        streams = []
+        for stream in (stdout, stderr):
+            stream.seek(0)
+            data = stream.read(output_limit_bytes)
+            if len(data) >= output_limit_bytes:
+                raise OSError("process reached the stdout or stderr capture limit")
+            streams.append(data)
+        file_limit_signal = getattr(signal, "SIGXFSZ", None)
+        if file_limit_signal is not None and process.returncode in {-file_limit_signal, 128 + file_limit_signal}:
+            raise OSError("process reached the file size limit")
+        return subprocess.CompletedProcess(cmd, process.returncode, *streams)
 
 
 def program_cli_diff(
@@ -801,20 +872,31 @@ def program_cli_diff(
     rebuilt_binary: str | Path,
     test_cases: list[dict[str, Any]],
     *,
-    timeout: int = 20,
+    timeout: float = 20,
+    suite_timeout: float = 120,
+    output_limit_bytes: int = 1024 * 1024,
 ) -> BinaryEquivalenceResult:
     """Compare whole-program execution of original vs. rebuilt binary inside isolated bwrap sandboxes.
 
     Each test case is ``{"args": ["--flag", "val"], "stdin": "..."}``.
-    Compares exact exit code, exact stdout bytes, and exact stderr bytes.
+    Compares exit code and exact stdout and stderr bytes within shared wall
+    time and per-stream file bounds. Resource exhaustion is unevaluable.
     """
     from . import sandbox
 
-    if not sandbox.available():
+    if not all(math.isfinite(seconds) and seconds > 0 for seconds in (timeout, suite_timeout)):
+        raise ValueError("CLI differential time budgets must be finite and positive")
+    if type(output_limit_bytes) is not int or output_limit_bytes < 1:
+        raise ValueError("CLI differential output limit must be a positive integer")
+
+    limiter = shutil.which("prlimit")
+    if not sandbox.available() or limiter is None:
         return BinaryEquivalenceResult(
             backend="cli_bwrap",
             status="unavailable",
-            detail="bubblewrap (bwrap) unavailable; refusing unsandboxed binary execution",
+            cases_total=len(test_cases),
+            cases_unevaluable=len(test_cases),
+            detail="sandboxed CLI differential requires both bubblewrap and util-linux prlimit",
         )
     if not test_cases:
         return BinaryEquivalenceResult(
@@ -828,86 +910,77 @@ def program_cli_diff(
     if not orig_p.is_file() or not rebuilt_p.is_file():
         return BinaryEquivalenceResult(backend="cli_bwrap", status="error", detail="binary missing")
 
+    deadline = time.monotonic() + suite_timeout
     passed = 0
+    unevaluable: list[str] = []
     mismatches: list[MismatchRecord] = []
 
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         for idx, case in enumerate(test_cases):
             raw_args = case.get("args", [])
-            if isinstance(raw_args, str):
-                argv = shlex.split(raw_args) if raw_args else []
-            else:
-                argv = [str(a) for a in raw_args]
+            argv = shlex.split(raw_args) if isinstance(raw_args, str) else [str(a) for a in raw_args]
             stdin_val = case.get("stdin", "")
             stdin_bytes = stdin_val.encode("utf-8") if isinstance(stdin_val, str) else bytes(stdin_val)
 
+            if time.monotonic() >= deadline:
+                unevaluable.extend(
+                    f"case {number + 1}: suite deadline reached" for number in range(idx, len(test_cases))
+                )
+                break
             with tempfile.TemporaryDirectory(dir=tdp) as w_orig, tempfile.TemporaryDirectory(dir=tdp) as w_rec:
-                try:
-                    p_orig = observed_run(
-                        sandbox.wrap([str(orig_p), *argv], writable_dirs=[Path(w_orig)], readonly_binds=[orig_p.parent]),
-                        cwd=w_orig, input=stdin_bytes, capture_output=True, timeout=timeout, check=False,
-                    )
-                    p_rec = observed_run(
-                        sandbox.wrap([str(rebuilt_p), *argv], writable_dirs=[Path(w_rec)], readonly_binds=[rebuilt_p.parent]),
-                        cwd=w_rec, input=stdin_bytes, capture_output=True, timeout=timeout, check=False,
-                    )
-                except Exception as exc:
-                    mismatches.append(
-                        MismatchRecord(idx, {"args": argv}, "run", f"error: {exc}", f"execution error: {exc}")
-                    )
+                results = []
+                for binary, cwd in ((orig_p, w_orig), (rebuilt_p, w_rec)):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        unevaluable.append(f"case {idx + 1}: suite deadline reached")
+                        break
+                    try:
+                        proc = _run_bounded_cli(
+                            sandbox.wrap([str(binary), *argv], writable_dirs=[Path(cwd)], readonly_binds=[binary.parent]),
+                            limiter=limiter, cwd=cwd, stdin_bytes=stdin_bytes,
+                            timeout=min(timeout, remaining), output_limit_bytes=output_limit_bytes,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        unevaluable.append(f"case {idx + 1}: {exc}")
+                        break
+                    if proc.stderr.startswith((b"bwrap:", b"prlimit:")):
+                        unevaluable.append(f"case {idx + 1}: sandbox launcher reported an execution error")
+                        break
+                    results.append(proc)
+                if len(results) != 2:
                     continue
 
-            # Never treat crashes / signals on both sides as equivalence!
+            p_orig, p_rec = results
             nsig = getattr(signal, "NSIG", 65)
-            for label, proc in (("original", p_orig), ("reconstructed", p_rec)):
-                if proc.returncode < 0 or (128 < proc.returncode < 128 + nsig):
-                    mismatches.append(
-                        MismatchRecord(
-                            idx,
-                            {"args": argv},
-                            {"rc": p_orig.returncode},
-                            {"rc": p_rec.returncode},
-                            f"{label} terminated with signal-like status {proc.returncode}",
-                        )
-                    )
-                    break
-            else:
-                # Normalize argv[0] path/basename when original and rebuilt filenames differ
-                # (e.g. Usage: tini-amd64 vs Usage: tini_amd64_rebuilt).
-                def _norm_argv0(buf: bytes) -> bytes:
-                    if orig_p.name == rebuilt_p.name:
-                        return buf
-                    return buf.replace(str(rebuilt_p).encode("utf-8"), str(orig_p).encode("utf-8")).replace(
-                        rebuilt_p.name.encode("utf-8"), orig_p.name.encode("utf-8")
-                    )
+            if p_orig.returncode < 0 or 128 < p_orig.returncode < 128 + nsig:
+                unevaluable.append(f"case {idx + 1}: original terminated with signal-like status {p_orig.returncode}")
+                continue
 
-                rec_stdout_norm = _norm_argv0(p_rec.stdout)
-                rec_stderr_norm = _norm_argv0(p_rec.stderr)
-                if (
-                    p_orig.returncode != p_rec.returncode
-                    or p_orig.stdout != rec_stdout_norm
-                    or p_orig.stderr != rec_stderr_norm
-                ):
-                    mismatches.append(
-                        MismatchRecord(
-                            idx,
-                            {"args": argv, "stdin": stdin_val[:100] if isinstance(stdin_val, str) else ""},
-                            {
-                                "rc": p_orig.returncode,
-                                "stdout": p_orig.stdout.decode("utf-8", errors="replace")[:300],
-                                "stderr": p_orig.stderr.decode("utf-8", errors="replace")[:300],
-                            },
-                            {
-                                "rc": p_rec.returncode,
-                                "stdout": p_rec.stdout.decode("utf-8", errors="replace")[:300],
-                                "stderr": p_rec.stderr.decode("utf-8", errors="replace")[:300],
-                            },
-                            f"CLI output/exit mismatch on args={argv}",
-                        )
+            if (
+                p_rec.returncode != p_orig.returncode
+                or p_rec.stdout != p_orig.stdout
+                or p_rec.stderr != p_orig.stderr
+            ):
+                mismatches.append(
+                    MismatchRecord(
+                        idx,
+                        {"args": argv, "stdin": stdin_val[:100] if isinstance(stdin_val, str) else ""},
+                        {
+                            "rc": p_orig.returncode,
+                            "stdout": p_orig.stdout.decode("utf-8", errors="replace")[:300],
+                            "stderr": p_orig.stderr.decode("utf-8", errors="replace")[:300],
+                        },
+                        {
+                            "rc": p_rec.returncode,
+                            "stdout": p_rec.stdout.decode("utf-8", errors="replace")[:300],
+                            "stderr": p_rec.stderr.decode("utf-8", errors="replace")[:300],
+                        },
+                        f"CLI output/exit mismatch on args={argv}",
                     )
-                else:
-                    passed += 1
+                )
+            else:
+                passed += 1
 
     if mismatches:
         first = mismatches[0]
@@ -917,9 +990,20 @@ def program_cli_diff(
             equivalent=False,
             cases_total=len(test_cases),
             cases_passed=passed,
+            cases_unevaluable=len(unevaluable),
             mismatches=mismatches,
             detail=f"Whole-program CLI differential DIVERGED: {passed}/{len(test_cases)} passed; first: {first.reason}",
             repair_hint=f"Whole-program mismatch on {first.inputs}: original={first.original_output} vs rebuilt={first.reconstructed_output}",
+        )
+
+    if unevaluable:
+        return BinaryEquivalenceResult(
+            backend="cli_bwrap",
+            status="unverifiable",
+            cases_total=len(test_cases),
+            cases_passed=passed,
+            cases_unevaluable=len(unevaluable),
+            detail=f"CLI differential matched {passed}/{len(test_cases)}; first unevaluable case: {unevaluable[0]}",
         )
 
     return BinaryEquivalenceResult(

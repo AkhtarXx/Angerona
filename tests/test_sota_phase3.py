@@ -414,10 +414,25 @@ def test_full_re_resume_workspace_uses_existing_workspace(monkeypatch, tmp_path)
     ws = tmp_path / "old_run"
     (ws / "code").mkdir(parents=True)
     (ws / "raw").mkdir(parents=True)
-    (ws / "run.json").write_text(json.dumps({"binary": str(binary)}), encoding="utf-8")
+    (ws / "docs").mkdir(parents=True)
     (ws / "code" / "all_decompiled.c").write_text("int main() {}", encoding="utf-8")
     (ws / "raw" / "analysis_graph.json").write_text("{\"nodes\":[]}", encoding="utf-8")
     (ws / "raw" / "security_slices.json").write_text("{}", encoding="utf-8")
+
+    from src.orchestration.batch_spine import (
+        RESUME_RECEIPT, batch_resume_receipt, write_batch_resume_receipt,
+    )
+
+    (ws / "run.json").write_text(
+        json.dumps({"binary": str(binary), "engine": "ida"}), encoding="utf-8"
+    )
+    for relative in (
+        "code/analysis.json", "code/EVIDENCE_LEDGER.json", "raw/batch_report.json",
+    ):
+        (ws / relative).write_text("{}", encoding="utf-8")
+    (ws / "code" / "EXPORT_MANIFEST.json").write_text('{"files": []}', encoding="utf-8")
+    receipt = batch_resume_receipt(ws, binary, "ida")
+    receipt_path = write_batch_resume_receipt(ws, receipt)
 
     calls = {}
 
@@ -452,6 +467,24 @@ def test_full_re_resume_workspace_uses_existing_workspace(monkeypatch, tmp_path)
     assert cli._cmd_full_re(ns) == 0
     assert calls.get("batch") is None
     assert calls.get("swarm") == str(ws)
+
+    graph = ws / "raw" / "analysis_graph.json"
+    original_graph = graph.read_bytes()
+    graph.write_text('{"nodes": ["changed"]}', encoding="utf-8")
+    assert cli._cmd_full_re(ns) == 2
+    original_envelope = receipt_path.read_text(encoding="utf-8")
+    envelope = json.loads(original_envelope)
+    envelope["receipt"] = batch_resume_receipt(ws, binary, "ida")
+    receipt_path.write_text(json.dumps(envelope), encoding="utf-8")
+    assert cli._cmd_full_re(ns) == 2
+    receipt_path.write_text(original_envelope, encoding="utf-8")
+    graph.write_bytes(original_graph)
+    binary.write_bytes(b"replacement bytes at the same path")
+    assert cli._cmd_full_re(ns) == 2
+    (ws / RESUME_RECEIPT).unlink()
+    assert cli._cmd_full_re(ns) == 2
+    assert "batch" not in calls
+
 
 
 def test_full_re_no_ai_uses_batch_only(monkeypatch):

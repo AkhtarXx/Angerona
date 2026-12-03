@@ -260,7 +260,7 @@ function renderReconstructed(r) {
   const rec = r.reconstruction;
   if (!rec) {
     panel.innerHTML = `<div class="card"><h3>Reconstructed Project</h3>
-      <div class="muted">No reconstructed project found in this workspace. Run <code>angerona reconstruct &lt;binary&gt;</code> to generate a verified C project.</div>
+      <div class="muted">No reconstructed project found in this workspace. Run <code>angerona reconstruct &lt;binary&gt;</code> to generate a C project with verification results.</div>
     </div>`;
     return;
   }
@@ -273,7 +273,7 @@ function renderReconstructed(r) {
         <div class="summary-tile"><div class="label">Functions</div><div class="value">${m.total_functions ?? funcs.length} (${m.compiled_count ?? 0} compiled)</div></div>
         <div class="summary-tile"><div class="label">Avg StructDiff</div><div class="value">${Number(m.average_structural_score || 0).toFixed(3)}</div></div>
         <div class="summary-tile"><div class="label">Behavior Match</div><div class="value">${m.behavior_equivalent_count ?? 0} / ${m.behavior_evaluated_count ?? 0}</div></div>
-        <div class="summary-tile"><div class="label">Whole Build / CLI</div><div class="value">${rec.whole_project_compiled ? "PASS" : "FAIL"} · ${esc(cliStatus)}</div></div>
+        <div class="summary-tile"><div class="label">Whole Build / CLI</div><div class="value">${esc(rec.whole_build_status || (rec.whole_project_compiled ? "PASS" : "FAIL"))} · ${esc(cliStatus)}</div></div>
       </div>
       <div class="finding-tags" style="margin-top:12px">
         <span class="tag" data-file="reconstructed_project/SECURITY_AUDIT_GUIDE.md" tabindex="0" role="button">SECURITY_AUDIT_GUIDE.md</span>
