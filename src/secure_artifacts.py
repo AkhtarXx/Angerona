@@ -12,6 +12,9 @@ from pathlib import Path, PurePosixPath
 from typing import Iterator
 
 
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
 def _audit_workspace(root: Path) -> bool:
     return (root / "run.json").is_file() and all(
         (root / name).is_dir() for name in ("code", "docs", "raw")
@@ -30,10 +33,24 @@ class SecureArtifactStore:
             raise ValueError("artifact directory must be a non-traversing relative path")
         self.relative_dir = relative
         self.path = self.workspace_root.joinpath(*relative.parts)
+        self._windows = os.name == "nt"
         self._dir_fd: int | None = None
         self._open_confined_directory()
 
     def _open_confined_directory(self) -> None:
+        if self._windows:
+            current = self.workspace_root
+            for component in self.relative_dir.parts:
+                current = current / component
+                if current.is_symlink():
+                    raise OSError(f"artifact component is a symlink: {component}")
+            self.path.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.path, 0o700)
+            except OSError:
+                pass
+            self._dir_fd = -1
+            return
         directory_flags = os.O_RDONLY
         if hasattr(os, "O_DIRECTORY"):
             directory_flags |= os.O_DIRECTORY
@@ -105,12 +122,18 @@ class SecureArtifactStore:
     def list_names(self) -> list[str]:
         """List plain child names through the already-confined directory handle."""
 
+        if self._windows:
+            return sorted(str(name) for name in os.listdir(self.path))
         return sorted(str(name) for name in os.listdir(self.dir_fd))
 
     def read_bytes(self, filename: str) -> bytes:
         self._validate_filename(filename)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(filename, flags, dir_fd=self.dir_fd)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | _BINARY
+        descriptor = (
+            os.open(self.path / filename, flags)
+            if self._windows
+            else os.open(filename, flags, dir_fd=self.dir_fd)
+        )
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode):
@@ -137,8 +160,36 @@ class SecureArtifactStore:
         self._validate_filename(filename)
         if self.matches(filename, data):
             return False
-        temporary = f".{filename}.{uuid.uuid4().hex}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        temporary = f".t{uuid.uuid4().hex[:16]}"
+        if self._windows:
+            temp_path = self.path / temporary
+            target_path = self.path / filename
+            descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(descriptor, view)
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                if target_path.exists():
+                    if not self.matches(filename, data):
+                        raise OSError(errno.EEXIST, "artifact name exists with different content")
+                    created = False
+                else:
+                    os.replace(temp_path, target_path)
+                    created = True
+                if created:
+                    self._observe_mutation("created", filename, data)
+                return created
+            finally:
+                try:
+                    temp_path.unlink()
+                except FileNotFoundError:
+                    pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _BINARY
         descriptor = os.open(temporary, flags, 0o600, dir_fd=self.dir_fd)
         try:
             try:
@@ -176,8 +227,29 @@ class SecureArtifactStore:
         """Durably replace one fixed-name metadata file without following links."""
 
         self._validate_filename(filename)
-        temporary = f".{filename}.{uuid.uuid4().hex}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        temporary = f".t{uuid.uuid4().hex[:16]}"
+        if self._windows:
+            temp_path = self.path / temporary
+            target_path = self.path / filename
+            descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(descriptor, view)
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                os.replace(temp_path, target_path)
+                self._observe_mutation("replaced", filename, data)
+            finally:
+                try:
+                    temp_path.unlink()
+                except FileNotFoundError:
+                    pass
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _BINARY
         descriptor = os.open(temporary, flags, 0o600, dir_fd=self.dir_fd)
         try:
             try:
@@ -208,23 +280,41 @@ class SecureArtifactStore:
 
         filename = ".artifact-store.lock"
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(filename, flags, 0o600, dir_fd=self.dir_fd)
+        descriptor = (
+            os.open(self.path / filename, flags, 0o600)
+            if self._windows
+            else os.open(filename, flags, 0o600, dir_fd=self.dir_fd)
+        )
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError("artifact-store lock is not a regular file")
-            try:
-                import fcntl
+            if self._windows:
+                import msvcrt
 
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-            except ImportError:
-                pass
+                if info.st_size == 0:
+                    os.write(descriptor, b"\0")
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            else:
+                try:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                except ImportError:
+                    pass
             yield
         finally:
             try:
-                import fcntl
+                if self._windows:
+                    import msvcrt
 
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             except (ImportError, OSError):
                 pass
             os.close(descriptor)
@@ -235,8 +325,12 @@ class SecureArtifactStore:
     def append_line(self, filename: str, line: str) -> None:
         self._validate_filename(filename)
         payload = (line.rstrip("\n") + "\n").encode("utf-8", errors="backslashreplace")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(filename, flags, 0o600, dir_fd=self.dir_fd)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | _BINARY
+        descriptor = (
+            os.open(self.path / filename, flags, 0o600)
+            if self._windows
+            else os.open(filename, flags, 0o600, dir_fd=self.dir_fd)
+        )
         try:
             try:
                 import fcntl
@@ -255,12 +349,16 @@ class SecureArtifactStore:
 
     def regular_file_bytes(self, *, suffixes: tuple[str, ...] = ()) -> int:
         total = 0
-        for name in os.listdir(self.dir_fd):
+        for name in os.listdir(self.path if self._windows else self.dir_fd):
             if suffixes and not name.endswith(suffixes):
                 continue
             try:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(name, flags, dir_fd=self.dir_fd)
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | _BINARY
+                descriptor = (
+                    os.open(self.path / name, flags)
+                    if self._windows
+                    else os.open(name, flags, dir_fd=self.dir_fd)
+                )
             except OSError:
                 continue
             try:
@@ -273,10 +371,14 @@ class SecureArtifactStore:
 
     def regular_file_count(self) -> int:
         total = 0
-        for name in os.listdir(self.dir_fd):
+        for name in os.listdir(self.path if self._windows else self.dir_fd):
             try:
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(name, flags, dir_fd=self.dir_fd)
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | _BINARY
+                descriptor = (
+                    os.open(self.path / name, flags)
+                    if self._windows
+                    else os.open(name, flags, dir_fd=self.dir_fd)
+                )
             except OSError:
                 continue
             try:
@@ -289,8 +391,12 @@ class SecureArtifactStore:
     def regular_file_size(self, filename: str) -> int | None:
         self._validate_filename(filename)
         try:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(filename, flags, dir_fd=self.dir_fd)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | _BINARY
+            descriptor = (
+                os.open(self.path / filename, flags)
+                if self._windows
+                else os.open(filename, flags, dir_fd=self.dir_fd)
+            )
         except FileNotFoundError:
             return None
         try:
@@ -303,7 +409,8 @@ class SecureArtifactStore:
 
     def close(self) -> None:
         if self._dir_fd is not None:
-            os.close(self._dir_fd)
+            if self._dir_fd >= 0:
+                os.close(self._dir_fd)
             self._dir_fd = None
 
     def __enter__(self) -> "SecureArtifactStore":

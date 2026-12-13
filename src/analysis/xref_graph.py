@@ -51,7 +51,11 @@ class XrefGraph:
                  library_marks: dict[str, bool] | None = None) -> None:
         if nx is None:
             raise RuntimeError("networkx is required; install with 'pip install networkx'")
-        self.g = nx.DiGraph()
+        # MultiDiGraph preserves parallel edges (a call-site edge and a
+        # callee-name edge between the same pair, or a calls edge shadowed
+        # by a jump edge) — a plain DiGraph silently destroys ~20% of the
+        # evidence the AnalysisGraph dedup keeps.
+        self.g = nx.MultiDiGraph()
         self.metadata: dict[str, Any] = dict(analysis_graph.metadata) if analysis_graph else {}
         self._library_marks: dict[str, bool] = library_marks or {}
         self._function_nodes_cache: list[str] | None = None
@@ -145,12 +149,25 @@ class XrefGraph:
     @staticmethod
     def _normalize_address(addr: Any) -> str:
         text = str(addr or "").strip().lower()
+        if text.startswith("ram:"):
+            text = text[4:].strip()
+        elif text.startswith("addr(") and text.endswith(")"):
+            text = text[5:-1].strip()
         if ":" in text:
             text = text.rsplit(":", 1)[1]
+        if text.startswith("0x"):
+            text = text[2:]
         try:
-            return f"{int(text, 0):x}"
+            return f"{int(text, 16):x}"
         except ValueError:
-            return text.replace("0x", "")
+            return text
+
+    def _pair_kinds(self, u: str, v: str) -> set[str]:
+        """All edge kinds that exist between u and v (parallel edges included)."""
+        data = self.g.get_edge_data(u, v)
+        if not data:
+            return set()
+        return {str(d.get("kind")) for d in data.values()}
 
     # ------------------------------------------------------- traversal primitives
 
@@ -160,7 +177,7 @@ class XrefGraph:
             return []
         preds = []
         for pred in self.g.predecessors(node_id):
-            if (pred, node_id) in self.g.edges and self.g.edges[pred, node_id].get("kind") == "calls":
+            if "calls" in self._pair_kinds(pred, node_id):
                 preds.append(pred)
         return preds
 
@@ -170,7 +187,7 @@ class XrefGraph:
             return []
         succs = []
         for succ in self.g.successors(node_id):
-            if (node_id, succ) in self.g.edges and self.g.edges[node_id, succ].get("kind") == "calls":
+            if "calls" in self._pair_kinds(node_id, succ):
                 succs.append(succ)
         return succs
 
@@ -185,8 +202,7 @@ class XrefGraph:
             if depth >= max_depth:
                 continue
             for pred in self.g.predecessors(current):
-                edge = self.g.edges[pred, current]
-                if edge.get("kind") != "calls":
+                if "calls" not in self._pair_kinds(pred, current):
                     continue
                 if ignore_library and self.is_library(pred):
                     continue
@@ -203,13 +219,13 @@ class XrefGraph:
         result: dict[str, int] = {}
         stack = [(node_id, 0)]
         seen = {node_id}
+        kinds = frozenset(edge_kinds)
         while stack:
             current, depth = stack.pop()
             if depth >= max_depth:
                 continue
             for succ in self.g.successors(current):
-                edge = self.g.edges[current, succ]
-                if edge.get("kind") not in edge_kinds:
+                if not (self._pair_kinds(current, succ) & kinds):
                     continue
                 if succ in seen:
                     continue
@@ -271,6 +287,8 @@ class XrefGraph:
         """
         paths: list[list[str]] = []
 
+        kinds = frozenset(edge_kinds)
+
         def dfs(current: str, goal: str, depth: int, path: list[str]) -> None:
             if len(paths) >= max_paths:
                 return
@@ -280,8 +298,7 @@ class XrefGraph:
             if depth >= max_depth:
                 return
             for succ in self.g.successors(current):
-                edge = self.g.edges[current, succ]
-                if edge.get("kind") not in edge_kinds:
+                if not (self._pair_kinds(current, succ) & kinds):
                     continue
                 if succ in path:
                     continue
@@ -302,6 +319,7 @@ class XrefGraph:
 
         pred: dict[str, str | None] = {source: None}
         depth: dict[str, int] = {source: 0}
+        kinds = frozenset(edge_kinds)
         queue = deque([source])
         while queue:
             u = queue.popleft()
@@ -310,7 +328,7 @@ class XrefGraph:
             if depth[u] >= max_depth:
                 continue
             for v in self.g.successors(u):
-                if self.g.edges[u, v].get("kind") not in edge_kinds:
+                if not (self._pair_kinds(u, v) & kinds):
                     continue
                 if v in pred:
                     continue
@@ -339,6 +357,7 @@ class XrefGraph:
         found: dict[str, list[str]] = {}
         pred: dict[str, str | None] = {source: None}
         depth: dict[str, int] = {source: 0}
+        kinds = frozenset(edge_kinds)
         queue = deque([source])
         while queue and remaining:
             u = queue.popleft()
@@ -353,7 +372,7 @@ class XrefGraph:
             if depth[u] >= max_depth:
                 continue
             for v in self.g.successors(u):
-                if self.g.edges[u, v].get("kind") not in edge_kinds:
+                if not (self._pair_kinds(u, v) & kinds):
                     continue
                 if v in pred:
                     continue
@@ -406,6 +425,7 @@ class XrefGraph:
         """
         if source not in self.g or target not in self.g:
             return None
+        kinds = frozenset(edge_kinds)
         queue: list[tuple[int, int, str, tuple[str, ...]]] = [
             (0, 0, source, (source,))
         ]
@@ -438,7 +458,7 @@ class XrefGraph:
             if raw_depth >= max_depth:
                 continue
             for successor in self.g.successors(current):
-                if self.g.edges[current, successor].get("kind") not in edge_kinds:
+                if not (self._pair_kinds(current, successor) & kinds):
                     continue
                 if successor in path:
                     continue
@@ -478,8 +498,7 @@ class XrefGraph:
                 if visited[u] >= max_depth:
                     continue
                 for v in self.g.successors(u):
-                    edge = self.g.edges[u, v]
-                    if edge.get("kind") != "calls":
+                    if "calls" not in self._pair_kinds(u, v):
                         continue
                     if v in visited:
                         continue
@@ -507,12 +526,12 @@ class XrefGraph:
     def reads_of(self, node_id: str) -> list[str]:
         """Return nodes with data_read edges *to* this node (reads of this data)."""
         return [p for p in self.g.predecessors(node_id)
-                if self.g.edges[p, node_id].get("kind") == "data_read"]
+                if "data_read" in self._pair_kinds(p, node_id)]
 
     def writes_to(self, node_id: str) -> list[str]:
         """Predecessors with data_write edges — writers of this data."""
         return [p for p in self.g.predecessors(node_id)
-                if self.g.edges[p, node_id].get("kind") == "data_write"]
+                if "data_write" in self._pair_kinds(p, node_id)]
 
     # ------------------------------------------------------- filtering
 
@@ -542,7 +561,7 @@ class XrefGraph:
     @classmethod
     def load_json(cls, path: str | Path) -> "XrefGraph":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        g = nx.DiGraph()
+        g = nx.MultiDiGraph()
         for n in data.get("nodes", []):
             nid = n.pop("id")
             g.add_node(nid, **n)

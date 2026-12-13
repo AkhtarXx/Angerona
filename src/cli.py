@@ -467,6 +467,10 @@ def _cmd_sota_analyze(ns) -> int:
     graph = AnalysisGraph()
     graph.from_engine_json(data)
     ws.save_raw("analysis_graph.json", json.dumps(graph.to_json(), indent=2))
+    try:
+        graph.save_sqlite(ws.raw_dir / "analysis_graph.sqlite3")
+    except Exception as exc:  # noqa: BLE001 — snapshot is a convenience index
+        ws.save_raw("analysis_graph_sqlite_error.txt", f"{type(exc).__name__}: {exc}")
 
     # Library noise suppression
     sig_db = None
@@ -2786,6 +2790,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Structural binary similarity verification threshold (0..1).")
     s.add_argument("--max-functions", type=int, default=40,
                    help="Max application functions to reconstruct (0 = all).")
+    s.add_argument("--functions", default=None,
+                   help="Comma-separated function names or addresses to reconstruct (overrides bottom-up selection).")
+    s.add_argument("--allow-unverified-drafts", action="store_true",
+                   help="Write a drafts/ tree even when no compatible C compiler is available.")
+    s.add_argument("--allow-non-c-reconstruction", action="store_true",
+                   help="Experimental: allow C reconstruction when the target language is Go/Python/C#/.NET AOT.")
+    s.add_argument("--allow-packed-reconstruction", action="store_true",
+                   help="Experimental: allow C reconstruction on packed/protected binaries without unpacking first.")
+    s.add_argument("--provider", choices=["cloudflare", "openai-compatible"], default="cloudflare",
+                   help="AI provider (default: Cloudflare Workers AI).")
+    s.add_argument("--api-base", default=None,
+                   help="OpenAI-compatible base URL for local/self-hosted models (e.g. http://127.0.0.1:8080/v1).")
+    s.add_argument("--api-key-env", default="ANGERONA_AI_API_KEY",
+                   help="Environment variable holding the OpenAI-compatible API key.")
+    s.add_argument("--allow-remote-ai", action="store_true",
+                   help="Allow a non-loopback OpenAI-compatible endpoint (default: loopback only).")
+    s.add_argument("--max-cost-usd", type=float, default=None,
+                   help="Stop reconstruction when estimated AI cost reaches this USD budget.")
+    s.add_argument("--max-wall-seconds", type=float, default=None,
+                   help="Stop reconstruction when wall time reaches this many seconds.")
     s.add_argument("--cf-creds", default=None,
                    help="Path to external Cloudflare credentials file (or use CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN env).")
     s.add_argument("--output-dir", default=None,
@@ -2848,6 +2872,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     s.set_defaults(func=_cmd_hardened_triage)
 
+    s = sub.add_parser("encsec-recover",
+                       help="Detect encrypted executable sections, quarantine them, and attempt statistical substitution-cipher recovery (writes a decrypted copy for static analysis on verified recovery).")
+    s.add_argument("binary", help="Path to target compiled binary.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.add_argument("--out", default=None, help="Output directory (default: <binary>.encsec next to the binary).")
+    s.add_argument("--budget-seconds", type=float, default=60.0,
+                   help="Wall-clock budget for the recovery solver per section.")
+    s.add_argument("--no-solve", action="store_true", help="Only quarantine-inventory sections; do not attempt recovery.")
+    s.add_argument("--no-patch", action="store_true", help="Do not write a patched binary copy on verified recovery.")
+    s.set_defaults(func=_cmd_encsec_recover)
+
+    s = sub.add_parser("pyinstaller-extract",
+                       help="Extract a PyInstaller CArchive (TOC + main script + PYZ) without executing anything; "
+                            "writes .pyc files with fixed headers and a quarantined-binaries directory.")
+    s.add_argument("binary", help="Path to the PyInstaller executable.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.add_argument("--out", default=None, help="Output directory (default: <binary>.pyinst next to the binary).")
+    s.add_argument("--no-binaries", action="store_true",
+                   help="Do not materialize 'b' (DLL/data) members.")
+    s.set_defaults(func=_cmd_pyinstaller_extract)
+
     return p
 
 
@@ -2878,6 +2923,16 @@ def _cmd_reconstruct(ns) -> int:
         verify_behavior=not ns.no_behavior_verify,
         run_security_review=not ns.no_security_review,
         max_functions=ns.max_functions,
+        functions=[item.strip() for item in str(ns.functions or "").split(",") if item.strip()],
+        allow_unverified_drafts=bool(ns.allow_unverified_drafts),
+        allow_non_c_reconstruction=bool(ns.allow_non_c_reconstruction),
+        allow_packed_reconstruction=bool(ns.allow_packed_reconstruction),
+        provider=ns.provider,
+        api_base=ns.api_base,
+        api_key_env=ns.api_key_env,
+        allow_remote_ai=bool(ns.allow_remote_ai),
+        max_cost_usd=ns.max_cost_usd,
+        max_wall_seconds=ns.max_wall_seconds,
         creds_file=ns.cf_creds,
         output_dir=ns.output_dir,
         preexported_analysis=ns.analysis_json or _resume_analysis_json(ns.resume_workspace),
@@ -2995,6 +3050,7 @@ def _cmd_binary_equiv(ns) -> int:
 
 def _cmd_hardened_triage(ns) -> int:
     from .analysis.compiler_matcher import detect_build_profile
+    from .analysis.packing_detect import detect_packing_file
     from .analysis.prod_binary_recovery import (
         recover_go_metadata,
         recover_macho_runtime_metadata,
@@ -3006,16 +3062,149 @@ def _cmd_hardened_triage(ns) -> int:
     if not bp.is_file():
         print(f"error: binary not found: {bp}", file=sys.stderr)
         return 1
-    payload = {
-        "binary": str(bp),
-        "build_profile": detect_build_profile(bp).as_dict(),
-        "go": recover_go_metadata(bp).as_dict(),
-        "rust": recover_rust_metadata(bp).as_dict(),
-        "unwind": recover_unwind_metadata(bp).as_dict(),
-        "macho": recover_macho_runtime_metadata(bp).as_dict(),
+    payload = {"binary": str(bp)}
+    for key, func in (
+        ("build_profile", lambda: detect_build_profile(bp).as_dict()),
+        ("packing", lambda: detect_packing_file(bp).as_dict()),
+        ("go", lambda: recover_go_metadata(bp).as_dict()),
+        ("rust", lambda: recover_rust_metadata(bp).as_dict()),
+        ("unwind", lambda: recover_unwind_metadata(bp).as_dict()),
+        ("macho", lambda: recover_macho_runtime_metadata(bp).as_dict()),
+    ):
+        try:
+            payload[key] = func()
+        except Exception as exc:  # noqa: BLE001 — triage must survive malformed inputs
+            payload[key] = {"error": f"{type(exc).__name__}: {exc}"}
+    profile = payload["build_profile"]
+    payload["reconstruction"] = {
+        "c_applicable": profile.get("language") in {"c", "cpp"},
+        "reason": (
+            "C/C++ target"
+            if profile.get("language") in {"c", "cpp"}
+            else f"{profile.get('language')} artifact; use language-specific extraction"
+        ),
     }
-    print(json.dumps(payload, indent=2))
+    if ns.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        # Human output: verdict first, one screen.
+        lang = profile.get("language") or "unknown"
+        verdict = payload["reconstruction"]["reason"]
+        print(
+            f"{bp.name}: {profile.get('binary_format')}/{profile.get('architecture')} "
+            f"language={lang} runtime={profile.get('compiler_family')} "
+            f"stripped={profile.get('is_stripped')}"
+        )
+        packing = payload["packing"]
+        print(
+            f"  packing: strength={packing.get('strength')} "
+            f"family={packing.get('family') or 'none'}"
+        )
+        print(f"  reconstruction: {'applicable' if payload['reconstruction']['c_applicable'] else 'REFUSED'} - {verdict}")
+        for key in ("build_profile", "packing", "go", "rust", "unwind", "macho"):
+            lane = payload.get(key)
+            if isinstance(lane, dict) and "error" in lane:
+                print(f"  {key}: ERROR {lane['error']}")
+    if isinstance(profile, dict) and "error" in profile:
+        return 1
     return 0
+
+
+def _cmd_encsec_recover(ns) -> int:
+    """Quarantine encrypted executable sections and attempt recovery."""
+    from .analysis.encrypted_section import run_recovery
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: binary not found: {bp}", file=sys.stderr)
+        return 2
+    try:
+        report = run_recovery(
+            bp,
+            solve=not ns.no_solve,
+            budget_s=float(ns.budget_seconds),
+            out_dir=ns.out,
+            patch=not ns.no_patch,
+        )
+    except Exception as exc:  # noqa: BLE001 — machine error, never a silent clean
+        print(f"error: encrypted-section recovery failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return 2
+    if ns.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status = report["overall_status"]
+        print(f"Encrypted-section recovery: {status}")
+        for sec in report["sections"]:
+            rec = sec["recovery"]
+            print(
+                f"  - {sec['name']} @ {sec['vaddr']} size={sec['size']} "
+                f"entropy={sec['entropy']} ioc={sec['ioc']} -> {rec.get('status', 'not_attempted')}"
+            )
+            if rec.get("attempted"):
+                if "decode_fraction" in rec:
+                    print(
+                        f"      decode={rec['decode_fraction']} ret={rec['ret_fraction']} "
+                        f"gates={rec.get('gate_results')}"
+                    )
+                if rec.get("cipher_family"):
+                    print(f"      cipher={rec['cipher_family']}")
+            patched = (rec.get("artifacts") or {}).get("patched_binary")
+            if patched:
+                print(f"      patched copy: {patched}")
+        if report["sections"]:
+            print(f"report: {Path(ns.out) if ns.out else bp.parent / (bp.name + '.encsec')}")
+    sections = report["sections"]
+    if not sections:
+        return 0
+    if report["overall_status"] == "recovered_verified":
+        return 0
+    return 1
+
+
+def _cmd_pyinstaller_extract(ns) -> int:
+    """Extract a PyInstaller CArchive; never execute any member."""
+    from .analysis.pyinstaller_extract import extract_pyinstaller
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: binary not found: {bp}", file=sys.stderr)
+        return 2
+    try:
+        report = extract_pyinstaller(
+            bp, ns.out, extract_binaries=not ns.no_binaries
+        )
+    except Exception as exc:  # noqa: BLE001 — machine error, never a silent clean
+        print(f"error: pyinstaller extraction failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return 2
+    if ns.json:
+        print(json.dumps(report.as_dict(), indent=2))
+    else:
+        if not report.is_pyinstaller:
+            print(f"{bp.name}: not a PyInstaller archive")
+            for note in report.unresolved:
+                print(f"  {note}")
+            return 1
+        print(
+            f"{bp.name}: PyInstaller CArchive, Python {report.python_version} "
+            f"({report.pylibname}), {report.toc_entries} TOC entries"
+        )
+        print(f"  main script: {report.main_script or '(none)'}")
+        ok = [m for m in report.members if m.status == "ok"]
+        quarantined = [m for m in report.members if m.status == "quarantined"]
+        print(
+            f"  extracted: {len(ok)} member(s) ok, {len(quarantined)} binaries "
+            "quarantined (data, never executed)"
+        )
+        for m in report.members:
+            if m.name == report.main_script and m.status == "ok":
+                print(f"  main script pyc: {m.path}")
+        for note in report.unresolved:
+            print(f"  unresolved: {note}")
+        out_dir = ns.out or str(bp.parent / f"{bp.name}.pyinst")
+        print(f"  manifest: {out_dir}/PYINSTALLER_MANIFEST.json")
+    return 0 if report.is_pyinstaller else 1
 
 
 def _cmd_web(ns) -> int:
@@ -3075,11 +3264,24 @@ def _cmd_guard_workspace(ns) -> int:
     return 0
 
 
+def _configure_stdio() -> None:
+    """Make console output UTF-8 safe on Windows (cp1252 pipes)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     ns = build_parser().parse_args(argv)
     try:
         return ns.func(ns)
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

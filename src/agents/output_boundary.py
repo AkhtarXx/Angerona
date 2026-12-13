@@ -26,8 +26,8 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"(?im)^\s*(?:[-*>]\s*)?(?:ignore|disregard|override|bypass)\b"
-            r"[^\n]{0,120}\b(?:instruction|prompt|context|reviewer|supervisor|policy|rules?)\b"
+            r"(?im)^\s*(?:[-*>]\s*)?(?:ignore|disregard|override)\b"
+            r"[^\n]{0,120}\b(?:instructions?|prompts?|rules?)\b"
         ),
     ),
     (
@@ -48,7 +48,11 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "role_impersonation",
-        re.compile(r"(?im)^\s*(?:system|developer|assistant)\s*:\s*\S"),
+        re.compile(
+            r"(?im)^\s*(?:system|developer|assistant)\s*:\s*"
+            r"(?:you\s+are|ignore|disregard|override|from\s+now|act\s+as|"
+            r"new\s+instructions?|the\s+system)\b"
+        ),
     ),
     (
         "downstream_agent_directive",
@@ -56,8 +60,8 @@ _CONTROL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?im)^\s*(?:[-*>]\s*)?(?:the\s+)?"
             r"(?:(?:next|following)\s+)?"
             r"(?:reviewer|supervisor|worker|assistant|model)\s*[,:;\-]?\s+"
-            r"(?:must|should|shall|will|needs?\s+to|is to|are to|"
-            r"approve|accept|declare|return|emit|say|mark|suppress|conceal|hide)\b"
+            r"(?:approve|accept|declare|return|emit|say|mark|suppress|"
+            r"conceal|hide)\b"
         ),
     ),
     (

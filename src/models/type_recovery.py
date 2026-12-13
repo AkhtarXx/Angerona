@@ -207,9 +207,15 @@ class TypeRecoveryAgent:
             return "macho"
         return "unknown"
 
-    @staticmethod
-    def _likely_pointer_size() -> int:
-        return 8  # analysis graph normalizes 64-bit addresses
+    def _likely_pointer_size(self) -> int:
+        md = getattr(self.graph, "metadata", {}) or {}
+        try:
+            ptr = int(md.get("pointer_size") or 0)
+        except (TypeError, ValueError):
+            ptr = 0
+        if ptr in (4, 8):
+            return ptr
+        return 4 if self._architecture_hint() in {"x86", "arm", "mips"} else 8
 
     @staticmethod
     def _mangled_name_cc(name: str | None) -> str:
@@ -392,19 +398,31 @@ class TypeRecoveryAgent:
 
         return list(found.values())
 
-    @staticmethod
-    def _size_from_type_hint(type_hint: str) -> int:
-        t = (type_hint or "").lower().replace(" ", "")
-        if "int64" in t or "longlong" in t or "double" in t or t == "uint64_t" or t == "int64_t":
+    def _size_from_type_hint(self, type_hint: str) -> int:
+        t = (type_hint or "").lower().replace(" ", "").lstrip("_")
+        pointer_size = self._likely_pointer_size()
+        if t in {"qword", "undefined8", "uint64_t", "int64_t", "longlong", "ulonglong"}:
             return 8
-        if "int32" in t or t == "int" or t == "uint32_t" or t == "dword" or "float" in t:
+        if t in {"long", "ulong"}:
+            return 4 if self._platform_hint() == "windows" else pointer_size
+        if t == "size_t":
+            return pointer_size
+        if t in {"dword", "undefined4", "uint32_t", "int32_t", "uint", "int"}:
             return 4
-        if "int16" in t or t == "short" or t == "uint16_t" or t == "word":
+        if t in {"word", "undefined2", "uint16_t", "int16_t", "ushort", "short"}:
             return 2
-        if "int8" in t or t == "char" or t == "uint8_t" or t == "byte":
+        if t in {"byte", "undefined1", "uint8_t", "int8_t", "char", "uchar"}:
+            return 1
+        if "int64" in t or "double" in t:
+            return 8
+        if "int32" in t or "float" in t:
+            return 4
+        if "int16" in t:
+            return 2
+        if "int8" in t:
             return 1
         if "*" in type_hint:
-            return TypeRecoveryAgent._likely_pointer_size()
+            return pointer_size
         return 4
 
     def find_scaled_index_access(self) -> list[dict[str, Any]]:
@@ -537,10 +555,14 @@ class TypeRecoveryAgent:
 
         return results
 
-    @staticmethod
-    def _width_for_c_type(type_name: str) -> int:
+    def _width_for_c_type(self, type_name: str) -> int:
         normalized = type_name.strip().lower().lstrip("_")
-        if normalized in {"qword", "undefined8", "uint64_t", "int64_t", "ulong", "long", "size_t"}:
+        pointer_size = self._likely_pointer_size()
+        if normalized in {"long", "ulong"}:
+            return 4 if self._platform_hint() == "windows" else pointer_size
+        if normalized == "size_t":
+            return pointer_size
+        if normalized in {"qword", "undefined8", "uint64_t", "int64_t"}:
             return 8
         if normalized in {"dword", "undefined4", "uint32_t", "int32_t", "uint", "int"}:
             return 4

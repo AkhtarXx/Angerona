@@ -494,6 +494,37 @@ class RetryLedger:
     def _acquire_lease(self, timeout_seconds: float) -> None:
         filename = ".retry-ledger.lock"
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        if os.name == "nt":
+            descriptor = os.open(self.store.path / filename, flags, 0o600)
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode):
+                    raise RetryStateError("retry ledger lock is not a regular file")
+                import msvcrt
+
+                if info.st_size == 0:
+                    os.write(descriptor, b"\0")
+                deadline = time.monotonic() + max(0.0, timeout_seconds)
+                contended = False
+                while True:
+                    try:
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        contended = True
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RetryLeaseBusy(
+                                "identical dispatch lease is still active"
+                            ) from exc
+                        time.sleep(min(0.05, remaining))
+                self._lease_fd = descriptor
+                self._lease_contended = contended
+            except Exception:
+                os.close(descriptor)
+                raise
+            return
         descriptor = os.open(filename, flags, 0o600, dir_fd=self.store.dir_fd)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
@@ -631,8 +662,15 @@ class RetryLedger:
         if descriptor is not None:
             self._lease_fd = None
             try:
-                import fcntl
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
         if not getattr(self, "_closed", True):

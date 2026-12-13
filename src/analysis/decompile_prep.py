@@ -604,8 +604,8 @@ def compute_d_score(
     )
     rank_tuple = (
         compile_gate,
-        behav_gate,
         vuln_gate,
+        behav_gate,
         struct_gate,
         round(max(0.0, min(1.0, structural_score)), 4),
         gated_r2i,

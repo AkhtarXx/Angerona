@@ -341,9 +341,15 @@ def extract_code_block(text: str, *, preferred_langs: tuple[str, ...] = ("c", "c
         blocks.append((match.group(1).strip().lower(), match.group(2).strip()))
     if blocks:
         for lang, code in blocks:
-            if lang in preferred_langs and code:
+            if lang in preferred_langs and code and not code.lstrip().startswith(("{", "[")):
                 return code
-        return max((code for _, code in blocks), key=len)
+        candidates = [
+            code for _, code in blocks
+            if code and not code.lstrip().startswith(("{", "["))
+        ]
+        if candidates:
+            return max(candidates, key=len)
+        return ""
     return raw
 
 
@@ -352,6 +358,11 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raw = (text or "").strip()
     if not raw:
         raise ValueError("Empty model response; expected JSON object.")
+    # Model output occasionally contains raw control characters inside code
+    # strings; JSON forbids them. Strip them before parsing.
+    raw = "".join(
+        ch for ch in raw if ch in "\n\r\t" or ord(ch) >= 0x20
+    )
 
     # Direct parse
     try:

@@ -34,6 +34,34 @@ DEFAULT_STRING_CHARS = 4096
 DEFAULT_TREE_FILES = 100_000
 DEFAULT_TREE_HASH_BYTES = 1024 * 1024 * 1024
 
+
+def _lock_exclusive(descriptor: int) -> None:
+    """Cross-platform advisory exclusive lock for a raw file descriptor."""
+    if os.name == "nt":
+        import msvcrt
+
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+
+def _lock_release(descriptor: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SECRET_KEY_RE = re.compile(
@@ -442,8 +470,6 @@ class ObservabilityLedger:
     """External authoritative trace ledger with a non-authoritative workspace mirror."""
 
     def __init__(self, workspace_root: str | Path) -> None:
-        import fcntl
-
         self.workspace_root = resolve_workspace_root(workspace_root)
         self.control_root = observability_control_root(self.workspace_root)
         self.db_path = self.control_root / "events.sqlite3"
@@ -458,7 +484,7 @@ class ObservabilityLedger:
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
-        fcntl.flock(init_fd, fcntl.LOCK_EX)
+        _lock_exclusive(init_fd)
         try:
             self._conn = sqlite3.connect(
                 self.db_path,
@@ -479,7 +505,7 @@ class ObservabilityLedger:
                 self._set_meta("trace_id", self.trace_id)
         finally:
             try:
-                fcntl.flock(init_fd, fcntl.LOCK_UN)
+                _lock_release(init_fd)
             finally:
                 os.close(init_fd)
 
@@ -789,11 +815,9 @@ class ObservabilityLedger:
     ) -> int:
         """Import valid child JSONL records as explicitly untrusted observations."""
 
-        import fcntl
-
         lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         lock_fd = os.open(self.control_root / "child-import.lock", lock_flags, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_exclusive(lock_fd)
         imported = 0
         try:
             spools = self._read_child_spools()
@@ -805,13 +829,29 @@ class ObservabilityLedger:
                 )
         finally:
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                _lock_release(lock_fd)
             finally:
                 os.close(lock_fd)
         return imported
 
     def _read_child_spools(self) -> list[tuple[str, bytes]]:
         """Read bounded regular child files through a no-follow directory handle."""
+
+        if os.name == "nt":
+            directory = self.workspace_root / "raw" / "observability"
+            if not directory.is_dir():
+                return []
+            rows: list[tuple[str, bytes]] = []
+            for path in sorted(directory.glob("child-*.jsonl")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    if path.stat().st_size > 64 * 1024 * 1024:
+                        continue
+                    rows.append((path.name, path.read_bytes()))
+                except OSError:
+                    continue
+            return rows
 
         try:
             directory_fd = self._open_mirror_dir()
@@ -933,7 +973,20 @@ class ObservabilityLedger:
         return mirror_fd
 
     def _append_mirror(self, event: Mapping[str, object]) -> None:
-        import fcntl
+        payload = _canonical_bytes(event) + b"\n"
+        if os.name == "nt":
+            mirror = self.workspace_root / "raw" / "observability"
+            mirror.mkdir(parents=True, exist_ok=True)
+            with (mirror / ".mirror.lock").open("a+b") as lock_handle:
+                _lock_exclusive(lock_handle.fileno())
+                try:
+                    with (mirror / "events.jsonl").open("ab") as event_handle:
+                        event_handle.write(payload)
+                        event_handle.flush()
+                        os.fsync(event_handle.fileno())
+                finally:
+                    _lock_release(lock_handle.fileno())
+            return
 
         directory_fd = self._open_mirror_dir()
         lock_fd = -1
@@ -943,14 +996,13 @@ class ObservabilityLedger:
             lock_fd = os.open(
                 ".mirror.lock", os.O_RDWR | os.O_CREAT | nofollow, 0o600, dir_fd=directory_fd
             )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            _lock_exclusive(lock_fd)
             event_fd = os.open(
                 "events.jsonl",
                 os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow,
                 0o600,
                 dir_fd=directory_fd,
             )
-            payload = _canonical_bytes(event) + b"\n"
             view = memoryview(payload)
             while view:
                 written = os.write(event_fd, view)
@@ -962,7 +1014,7 @@ class ObservabilityLedger:
                 os.close(event_fd)
             if lock_fd >= 0:
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    _lock_release(lock_fd)
                 finally:
                     os.close(lock_fd)
             os.close(directory_fd)
@@ -1033,7 +1085,30 @@ class ObservabilityLedger:
         }
 
     def rebuild_mirror(self) -> None:
-        import fcntl
+        if os.name == "nt":
+            mirror = self.workspace_root / "raw" / "observability"
+            mirror.mkdir(parents=True, exist_ok=True)
+            temporary = mirror / f".events.{uuid.uuid4().hex}.tmp"
+            with (mirror / ".mirror.lock").open("a+b") as lock_handle:
+                _lock_exclusive(lock_handle.fileno())
+                try:
+                    self._conn.row_factory = sqlite3.Row
+                    with temporary.open("wb") as handle:
+                        for row in self._conn.execute(
+                            "SELECT * FROM events ORDER BY sequence"
+                        ):
+                            handle.write(_canonical_bytes(self._row_event(row)) + b"\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, mirror / "events.jsonl")
+                    self._set_meta("mirror_dirty", "0")
+                finally:
+                    _lock_release(lock_handle.fileno())
+                    try:
+                        temporary.unlink()
+                    except FileNotFoundError:
+                        pass
+            return
 
         directory_fd = self._open_mirror_dir()
         temporary = f".events.{uuid.uuid4().hex}.tmp"
@@ -1046,7 +1121,7 @@ class ObservabilityLedger:
                 0o600,
                 dir_fd=directory_fd,
             )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            _lock_exclusive(lock_fd)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
             self._conn.row_factory = sqlite3.Row
@@ -1071,7 +1146,7 @@ class ObservabilityLedger:
                 pass
             if lock_fd >= 0:
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    _lock_release(lock_fd)
                 finally:
                     os.close(lock_fd)
             os.close(directory_fd)
@@ -1306,12 +1381,13 @@ class ChildTraceSpool:
                 json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
             )
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(self.filename, flags, dir_fd=self.store.dir_fd)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            os.fsync(self.store.dir_fd)
+            if os.name != "nt":
+                descriptor = os.open(self.filename, flags, dir_fd=self.store.dir_fd)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                os.fsync(self.store.dir_fd)
         self.sequence += 1
         self.previous_sha256 = digest
         return record

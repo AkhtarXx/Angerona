@@ -561,9 +561,9 @@ def run_android_audit(
             native_static = {"complete": True, "records": [], "status": "not-applicable"}
         elif not (native_ownership_manifest and native_universe and native_lane_epoch_id):
             native_static = {
-                "complete": False, "records": [], "launch_blocked": True,
-                "status": "unverifiable",
-                "reason": "native analysis requires an ownership manifest, target universe and lane epoch",
+                "complete": False, "records": [], "launch_blocked": False,
+                "status": "refusal",
+                "reason": "native lane refused: ownership manifest, target universe and lane epoch are required; static/non-native evidence remains auditable",
             }
         else:
             native_static = analyze_native_static_evidence(
@@ -581,11 +581,23 @@ def run_android_audit(
         native_static["native_lane_epoch_id"] = native_lane_epoch_id
         report.metadata["native_static_evidence"] = native_static
         unresolved_opaque = list(binary_inventory.get("unresolved_opaque_members", []))
-        native_static_incomplete = bool(native_paths and not native_static.get("complete"))
+        native_static_incomplete = bool(
+            native_paths
+            and not native_static.get("complete")
+            and native_static.get("status") != "refusal"
+        )
         if native_static.get("launch_blocked"):
             report.status = "error"
             report.refusal_reasons.append(
-                "native ownership HOLD blocked IDA and all downstream native AI launch"
+                "native ownership HOLD blocked native AI launch"
+            )
+        elif native_static.get("status") == "refusal":
+            if report.status == "completed":
+                report.status = "partial"
+            report.metadata["native_lane_refused"] = True
+            report.refusal_reasons.append(
+                "native-static-lane-refused: ownership manifest/universe/lane epoch "
+                "missing; non-native findings remain valid"
             )
         runtime_reasons = (
             (["packer-detected"] if packed else [])
@@ -885,6 +897,16 @@ def run_android_audit(
                     "duplicate_of": str(cached_semantic.get("path", "")),
                 })
                 continue
+            if not run_rules:
+                dex_semantic_results.append({
+                    **target,
+                    "path": str(candidate),
+                    "sha256": digest,
+                    "status": "skipped",
+                    "complete": False,
+                    "reason": "--no-rules",
+                })
+                continue
             output_dir = dex_semantic_root / f"dex-{index:04d}-{digest}"
             semantic = disassemble_dex(
                 candidate, output_dir, timeout=timeout_per_step,
@@ -899,6 +921,7 @@ def run_android_audit(
             dex_semantic_results.append(result_row)
             semantic_by_hash[digest] = dict(result_row)
         report.metadata["dex_semantic_coverage"] = {
+            "status": "skipped" if not run_rules else "checked",
             "targets_expected": len(dex_semantic_results),
             "targets_complete": sum(
                 bool(item.get("complete")) for item in dex_semantic_results

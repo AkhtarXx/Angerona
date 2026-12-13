@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "AI-powered binary security workspace for defensive reverse engineering with IDA Pro or Ghidra."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6,<7", "pyaxmlparser>=0.3.31,<0.4", "numpy>=1.26,<3", "networkx>=3,<4"]
+dependencies = ["PyYAML>=6,<7", "pyaxmlparser>=0.3.31,<0.4", "numpy>=1.26,<3", "networkx>=3,<4", "pyelftools>=0.29,<1"]
 license = { file = "LICENSE" }
 authors = [{ name = "Angerona contributors" }]
 keywords = [

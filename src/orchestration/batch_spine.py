@@ -352,6 +352,18 @@ class BatchSpine:
 
     def _run_pipeline(self, spec: BatchJobSpec, env: dict[str, str]) -> BatchJobResult:
         """Internal pipeline implementation."""
+        # A BatchSpine instance is reusable; never let a failed second run reuse
+        # the first run's graph/analysis state.
+        self._workspace = None
+        self._checkpoint_db = None
+        self._engine = None
+        self._engine_analysis = {}
+        self._analysis_graph = None
+        self._xref_graph = None
+        self._signature_db = None
+        self._signature_matches = None
+        self._signature_match_source = None
+        self._type_recovery = None
         overall_start = time.monotonic()
         stage_logs: list[dict[str, Any]] = []
         artifacts: dict[str, str] = {}
@@ -705,6 +717,11 @@ class BatchSpine:
             "export_count": len(self._engine_analysis.get("exports", [])),
             "string_count": len(self._engine_analysis.get("strings", [])),
         }
+        if int(result["function_count"]) <= 0:
+            raise RuntimeError(
+                "engine analysis returned zero functions; refusing to report a "
+                "successful analyze stage"
+            )
         cache_path = self._engine_analysis.get("_cache")
         if cache_path:
             artifacts["engine_cache"] = str(cache_path)
@@ -740,7 +757,7 @@ class BatchSpine:
 
     def _stage_graph(self, spec: BatchJobSpec, artifacts: dict[str, str]) -> dict[str, Any]:
         """Build the engine-agnostic analysis graph."""
-        if self._engine_analysis is None:
+        if not self._engine_analysis:
             raise RuntimeError("No engine analysis available for graph build")
         self._analysis_graph = AnalysisGraph()
         self._analysis_graph.from_engine_json(self._engine_analysis)

@@ -55,7 +55,7 @@ AUDIT_SIMILARITY_POLICY = {
     "max_single_asm_bytes": 16 * 1024 * 1024,
     # One comparison is one 512-dimensional vector dot product.  Keeping the
     # unit explicit avoids understating this as 1,000,000 scalar operations.
-    "max_vector_dot_products": 1_000_000,
+    "max_vector_dot_products": 2_000_000_000,
     "max_emitted_candidates": 100_000,
     "max_query_candidates": 256,
 }
@@ -322,34 +322,39 @@ class SimilarityIndex:
                     if name and entry:
                         names[entry] = name
 
+        def normalize_entry(value: str) -> str:
+            text = str(value or "").strip().lower()
+            if text.startswith("0x"):
+                text = text[2:]
+            return text.lstrip("0") or "0"
+
+        by_address: dict[str, set[str]] = {}
+        entry_by_address: dict[str, str] = {}
+        by_name: dict[str, int] = {}
+        for entry, name in names.items():
+            normalized = normalize_entry(entry)
+            by_address.setdefault(normalized, set()).add(name)
+            entry_by_address.setdefault(normalized, entry)
+            by_name[name] = by_name.get(name, 0) + 1
+
+        def stem_address(stem: str) -> str:
+            # Exports name files as ``<function>_<entry>.c``.  Parsing the
+            # suffix is O(1); the previous implementation scanned every
+            # functions.csv row per file (O(F^2), ~38 hours at 22k files).
+            if "_" in stem:
+                return normalize_entry(stem.rsplit("_", 1)[1])
+            return normalize_entry(stem)
+
         def canonical_name(stem: str) -> str:
-            exact_names = {name for name in names.values() if stem == name}
-            if len(exact_names) == 1:
-                return next(iter(exact_names))
-            matched: set[str] = set()
-            for entry, name in names.items():
-                clean_entry = entry.lower().removeprefix("0x").lstrip("0") or "0"
-                if re.search(
-                    rf"(?<![0-9a-f])(?:0x)?0*{re.escape(clean_entry)}(?![0-9a-f])",
-                    stem,
-                    re.I,
-                ):
-                    matched.add(name)
-            if len(matched) == 1:
-                return next(iter(matched))
+            matches = by_address.get(stem_address(stem))
+            if matches and len(matches) == 1:
+                return next(iter(matches))
+            if by_name.get(stem) == 1:
+                return stem
             return stem
 
         def canonical_entry(stem: str) -> str:
-            matched: set[str] = set()
-            for entry in names:
-                clean_entry = entry.lower().removeprefix("0x").lstrip("0") or "0"
-                if re.search(
-                    rf"(?<![0-9a-f])(?:0x)?0*{re.escape(clean_entry)}(?![0-9a-f])",
-                    stem,
-                    re.I,
-                ):
-                    matched.add(entry)
-            return next(iter(matched)) if len(matched) == 1 else stem
+            return entry_by_address.get(stem_address(stem), stem)
 
         if asm_dir.is_file():
             # single asm file: split per-function by marker

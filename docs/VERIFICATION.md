@@ -19,7 +19,7 @@ provisioned Ghidra, GCC, Clang, Unicorn, GDB, and bubblewrap toolchain.
 | Atomic repair publication | Two targeted checks passed after the publication change, including real recompilation and differential verification with a stub provider. |
 | Real deterministic Ghidra run | 8 of 8 stages passed on a benign compiled ELF. Resume accepted the unchanged run and rejected changed target bytes, an edited exported artifact, and a recomputed workspace receipt. |
 | Real differential checks | GCC and Clang at `-O0` and `-O2` each produced 3 matching cases and exposed 3 deliberately divergent arithmetic cases. |
-| Native Windows checks | Eight focused regressions passed. `full-re --no-ai --json` returned code 2 with Linux/WSL guidance. |
+| Native Windows checks | `--help` under a pipe, workspace/observability/secure-artifact/audit-state/context/retry/export-staging checks, 24 output-boundary tests, and 12 Wave-1 regression tests passed. `full-re --no-ai --json` still returns code 2 with Linux/WSL guidance. See `docs/WINDOWS.md`. |
 
 The local receipt uses SHA-256 to bind the output to the target and the outside
 audit ledger. Behavior reports distinguish matching, divergent, and unevaluable

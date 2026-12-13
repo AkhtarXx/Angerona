@@ -46,8 +46,10 @@ def test_pinned_apk_static_only_does_not_self_corroborate(tmp_path: Path):
     """
     apk = _mk_pinned_apk(tmp_path / "pinned.apk")
     r = run_android_audit(apk, try_runtime_extract=False)
-    assert r.status == "error"
-    assert r.metadata["native_static_evidence"]["launch_blocked"] is True
+    assert r.status in {"partial", "error"}
+    native = r.metadata["native_static_evidence"]
+    assert native["launch_blocked"] is False
+    assert native["status"] == "refusal"
     # The audit finds ptrace + frida_scan static categories, but no runtime
     # extraction was attempted -> no runtime witness -> NOT corroborated.
     tamper = [f for f in r.findings if f.module == "native_anti_tamper_scanner"]

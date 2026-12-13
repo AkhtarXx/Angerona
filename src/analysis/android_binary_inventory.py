@@ -1889,6 +1889,7 @@ def materialize_binary_evidence(
     ownership_manifest: str | Path | None = None,
     native_universe: str | Path | None = None,
     native_lane_epoch_id: str | None = None,
+    native_lane_refused: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
@@ -1919,11 +1920,14 @@ def materialize_binary_evidence(
         # Non-native artifacts need no native launch authority. Never turn that
         # convenience into implicit permission to analyze ELF bytes.
         evidence_root = root / "_angerona_binary_evidence"
-        require_non_native_artifacts(root)
-        if precomputed_native_records:
+        if not native_lane_refused:
+            require_non_native_artifacts(root)
+        if precomputed_native_records and not native_lane_refused:
             raise ValueError("native records require signed native ownership routing")
         app_targets, excluded_targets, hold_targets = set(), set(), set()
-        routing_binding = {"status": "not-applicable"}
+        routing_binding = {
+            "status": "refused" if native_lane_refused else "not-applicable"
+        }
     records: list[dict[str, Any]] = []
     evidence_cache: dict[str, dict[str, Any]] = {}
     precomputed_by_hash: dict[str, dict[str, Any]] = {}
@@ -2001,6 +2005,22 @@ def materialize_binary_evidence(
             continue
         relative = path.relative_to(root).as_posix()
         kind = detect_android_binary_format(relative, data)
+        if native_lane_refused and (
+            data[:4] == b"\x7fELF" or _embedded_executable_magics(data)
+        ):
+            refused = {
+                "path": relative,
+                "sha256": _sha256(data),
+                "bytes": len(data),
+                "format": kind,
+                "review_required": False,
+                "analysis_complete": False,
+                "limitation": "native-lane-refused",
+                "required_evidence": [],
+            }
+            records.append(refused)
+            publish_progress(path_index, relative, refused)
+            continue
         entropy = _entropy(data)
         relevant, reason = _security_relevant(relative, kind, entropy)
         payload_profile: dict[str, Any] = {}
@@ -2250,8 +2270,9 @@ def materialize_binary_evidence(
     discovered_elf_targets = {
         str(item.get("sha256") or "") for item in records
         if item.get("format") == "elf"
+        and item.get("limitation") != "native-lane-refused"
     }
-    if discovered_elf_targets != app_targets | excluded_targets:
+    if not native_lane_refused and discovered_elf_targets != app_targets | excluded_targets:
         raise ValueError("Android AI artifact set does not conserve exact native routing universe")
     result = {
         "schema_version": 1,

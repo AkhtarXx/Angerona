@@ -102,6 +102,49 @@ def _has_java_exe(root: Path) -> bool:
     return (root / "bin" / "java").exists() or (root / "bin" / "java.exe").exists()
 
 
+def _ghidra_required_java(ghidra_install: Path) -> int | None:
+    """Read ``application.java.min`` from Ghidra's application.properties."""
+    for rel in (
+        "Ghidra/application.properties",
+        "support/application.properties",
+        "application.properties",
+    ):
+        props = ghidra_install / rel
+        try:
+            text = props.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("application.java.min"):
+                _, _, value = line.partition("=")
+                try:
+                    return int(value.strip().split(".")[0])
+                except ValueError:
+                    return None
+    return None
+
+
+def _java_major_version(java_home: str | None) -> int | None:
+    """Best-effort major version from ``$JAVA_HOME/release`` (no subprocess)."""
+    if not java_home:
+        return None
+    release = Path(java_home) / "release"
+    try:
+        text = release.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("JAVA_VERSION="):
+            value = line.split("=", 1)[1].strip().strip('"')
+            try:
+                major = value.split(".")[0]
+                return int(major)
+            except ValueError:
+                return None
+    return None
+
+
 def find_ghidra_install() -> Path | None:
     """Locate a Ghidra installation directory.
 
@@ -453,10 +496,27 @@ class Config:
     # ---------------------------------------------------------------- ghidra
 
     @property
+    def runs_dir(self) -> Path:
+        """Default run workspace root.
+
+        Kept as a property (not a dataclass field) so every caller shares the
+        same location and ``reconstruct`` works without ``--output-dir``.
+        """
+        return self.state_dir / "runs"
+
+    @property
     def analyze_headless(self) -> Path | None:
         if not self.ghidra_install:
             return None
-        return self.ghidra_install / "support" / "analyzeHeadless"
+        support = self.ghidra_install / "support"
+        if os.name == "nt":
+            candidates = [support / "analyzeHeadless.bat", support / "analyzeHeadless"]
+        else:
+            candidates = [support / "analyzeHeadless", support / "analyzeHeadless.bat"]
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return candidates[0]
 
     def ghidra_ready(self) -> tuple[bool, str]:
         if not self.ghidra_install:
@@ -468,6 +528,13 @@ class Config:
             return False, f"analyzeHeadless missing under {self.ghidra_install}"
         if not self.java_home:
             return False, "JDK 21+ not found. Install a JDK and/or set JAVA_HOME."
+        required = _ghidra_required_java(self.ghidra_install)
+        actual = _java_major_version(self.java_home)
+        if required and actual and actual < required:
+            return False, (
+                f"Ghidra requires Java {required}+ but JAVA_HOME is Java {actual}. "
+                f"Set JAVA_HOME to a JDK {required}+ install."
+            )
         bad = _dot_element(self.projects_dir)
         if bad:
             return False, (
@@ -579,7 +646,7 @@ class Config:
         env["XDG_CONFIG_HOME"] = str(config_home)
         if self.java_home:
             env["JAVA_HOME"] = self.java_home
-            env["PATH"] = f"{self.java_home}/bin:" + env.get("PATH", "")
+            env["PATH"] = f"{self.java_home}/bin{os.pathsep}" + env.get("PATH", "")
         return env
 
     def ida_env(self) -> dict[str, str]:

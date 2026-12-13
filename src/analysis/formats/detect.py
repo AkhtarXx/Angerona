@@ -31,11 +31,10 @@ def _is_pyc(data: bytes) -> bool:
 
     Per CPython source (importlib._bootstrap_external): the 4-byte magic at
     file offset 0 is bytes 0-1 = version word, bytes 2-3 = 0x0d 0x0a (\\r\\n).
-    We verify this exact marker rather than any version word, then pin the
-    variant via PycProcessor.PYC_MAGICS.
-    A bare 0x0d 0x0a pair elsewhere is NOT enough — plain text/CRLF files
-    could false-positive, so we additionally require the file to pass a marshal-
-    shaped header probe (4th byte is a well-known flag value).
+    We verify this exact marker, then pin the variant via
+    PycProcessor.PYC_MAGICS (kept in sync with the version-word set below).
+    A bare 0x0d 0x0a pair alone is NOT enough — plain text/CRLF files could
+    false-positive, so the version word must be a known CPython magic.
     """
     if len(data) < 16:
         return False
@@ -43,8 +42,10 @@ def _is_pyc(data: bytes) -> bool:
         return False
     # byte 12-15 is the .pyc header (mtime size info / flags); a tiny structural gate
     # on the version word keeps text files from tripping this detector.
+    # Version words kept in sync with PycProcessor.PYC_MAGICS (3.7-3.13).
     return data[:2] in {
-        b"\xa7\x0d", b"\x42\x0d", b"\x61\x0d", b"\x6f\x0d", b"\x55\x0d", b"\x0d\x0d",
+        b"\x42\x0d", b"\x55\x0d", b"\x61\x0d", b"\x6f\x0d", b"\xa7\x0d",
+        b"\xcb\x0d", b"\xf3\x0d",
         b"\x2b\x0e",
     }
 

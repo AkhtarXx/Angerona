@@ -124,6 +124,24 @@ id_ed25519
 
 # Generated target binaries and reverse-engineering databases
 /samples/crackme
+/reversed/
+reversed/
+/.venv-wsl/
+/benchmarks/ctf_corpus/*.7z
+/benchmarks/ctf_corpus/flare_*/
+/benchmarks/ctf_corpus/google_x86perm.bin
+/benchmarks/ctf_corpus/PASSWORD.txt
+/benchmarks/ctf_corpus/*_sota.json
+/benchmarks/ctf_corpus/*_sota.log
+/benchmarks/ctf_corpus/gctf_*
+/benchmarks/ctf_corpus/x86perm_recon*/
+/benchmarks/ctf_corpus/x86perm_recon*.json
+/benchmarks/ctf_corpus/x86perm_main*.json
+/benchmarks/ctf_corpus/checksum_main_a.c
+/benchmarks/ctf_corpus/*.encsec/
+/benchmarks/ctf_corpus/*_encsec/
+/benchmarks/ctf_corpus/*.decrypted.*
+/benchmarks/ctf_corpus/*.pyinst/
 *.id0
 *.id1
 *.id2

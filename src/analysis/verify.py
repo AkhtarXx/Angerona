@@ -52,6 +52,16 @@ _QUOTE = re.compile(r"'([^']{2,80})'")              # 'token'
 _DQUOTE = re.compile(r'"([^"]{2,80})"')             # "token"
 _BARE = re.compile(r"\b([A-Z][A-Z0-9_]{5,60})\b")   # RANSOM_KEY, CREATEFILE_W
 _IMPORT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,60})\(")  # Foo(  call site
+_API_NAME = re.compile(r"[A-Z][A-Za-z0-9_]{3,60}")
+_STRINGISH = re.compile(r"[\s:/\\\"'%]")
+_FILENAME = re.compile(r"[./\\]")
+_LIBC_NAMES = {
+    "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strncat", "strlen",
+    "memcpy", "memmove", "memset", "memcmp", "printf", "fprintf", "sprintf",
+    "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "malloc",
+    "calloc", "realloc", "free", "fopen", "fclose", "fread", "fwrite",
+    "getenv", "setenv", "system", "popen", "exit", "abort", "assert",
+}
 _REPORT_STATUS_TOKENS = {
     "CONFIRMED",
     "REJECTED",
@@ -106,6 +116,12 @@ def verify_capabilities(report: str, export_dir: str | Path) -> VerificationRepo
     for cap, required in _CAPABILITY_REQUIREMENTS.items():
         if cap not in text:
             continue
+        if cap == "inject" and not re.search(
+            r"(process|dll|shellcode|thread|remote|apc|hollow)", text
+        ):
+            # "command injection"/"SQL injection" are vulnerability classes, not
+            # process-injection claims; do not demand VirtualAlloc for them.
+            continue
         checked += 1
         # A required API is "supported" if any known import *contains* it (case-insensitive
         # substring) -- e.g. required "internetopen" matches "InternetOpenA".
@@ -148,11 +164,21 @@ def extract_cited_tokens(report: str) -> CitedTokens:
     for rx in (_BACKTICK, _QUOTE, _DQUOTE, _BARE):
         for m in rx.finditer(report or ""):
             tok = m.group(1).strip()
-            if len(tok) >= 2 and not _is_auto_name(tok) and not _is_report_status_token(tok):
+            if len(tok) < 2 or _is_auto_name(tok) or _is_report_status_token(tok):
+                continue
+            if _FILENAME.search(tok) or "_" in tok:
                 out.strings.add(tok)
+            elif _API_NAME.fullmatch(tok):
+                out.imports.add(tok)
+            else:
+                if tok.lower() not in _LIBC_NAMES:
+                    out.strings.add(tok)
     for m in _IMPORT.finditer(report or ""):
         tok = m.group(1)
-        if not _is_auto_name(tok):
+        # Only API-style identifiers are treated as import claims.  Treating
+        # every `memcpy(`/`strcmp(` call as an import produced false NEEDS_WORK
+        # on statically linked binaries.
+        if _API_NAME.fullmatch(tok) and not _is_auto_name(tok):
             out.imports.add(tok)
     return out
 

@@ -398,12 +398,13 @@ class RunWorkspace:
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp, target)
-                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                descriptor = os.open(self.root, flags)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                if os.name == "posix":
+                    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    descriptor = os.open(self.root, flags)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
             finally:
                 try:
                     tmp.unlink()

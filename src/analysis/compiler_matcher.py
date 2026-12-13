@@ -54,7 +54,7 @@ class DetectedBuildProfile:
     compiler_version: str = ""
     is_pie: bool = True
     has_stack_protector: bool = False
-    is_stripped: bool = False
+    is_stripped: bool | None = None
     estimated_opt_order: list[str] = field(default_factory=lambda: ["-O0", "-O1", "-O2", "-Os"])
     evidence: list[str] = field(default_factory=list)
 
@@ -207,6 +207,7 @@ def _detect_elf_details(data: bytes, profile: DetectedBuildProfile) -> None:
         pass
 
     # Fallback raw-byte scan if pyelftools is unavailable
+    profile.evidence.append("pyelftools unavailable; ELF details degraded")
     if b"__stack_chk_fail" in data:
         profile.has_stack_protector = True
     if _CLANG_COMMENT_RE.search(data):
@@ -226,6 +227,13 @@ def _detect_pe_details(data: bytes, profile: DetectedBuildProfile) -> None:
             profile.architecture = {0x8664: "x86_64", 0x014C: "i386", 0xAA64: "aarch64"}.get(
                 machine, f"pe_machine_0x{machine:x}"
             )
+            coff = pe_off + 4
+            if coff + 16 <= len(data):
+                symbol_count = struct.unpack_from("<I", data, coff + 12)[0]
+                profile.is_stripped = symbol_count == 0
+                profile.evidence.append(
+                    f"PE COFF symbol table entries={symbol_count}"
+                )
     if _MSVC_MARKER_RE.search(data):
         profile.compiler_family = "msvc"
         profile.evidence.append("PE MSVC runtime markers present")
@@ -233,6 +241,122 @@ def _detect_pe_details(data: bytes, profile: DetectedBuildProfile) -> None:
         profile.compiler_family = "clang"
     elif _GCC_COMMENT_RE.search(data):
         profile.compiler_family = "gcc"
+
+
+def _detect_language_hints(data: bytes, profile: DetectedBuildProfile) -> None:
+    """Detect high-level language/runtime from binary strings and headers.
+
+    Compiler-family detection alone mislabels PyInstaller as C/MSVC, .NET AOT as
+    C/unknown, and Go as C/unknown.  These hints are intentionally conservative
+    and recorded as evidence.
+    """
+    # Scan the full buffer: runtime markers may live in large overlays or
+    # debug sections far beyond the first 8 MiB.
+    sample = data
+    lower = sample.lower()
+    if (
+        b"pyinstaller" in lower
+        or b"pyz-00" in lower
+        or b"meipass" in lower
+        or (b"python3" in lower and b"pyi-" in lower)
+    ):
+        profile.language = "python"
+        profile.compiler_family = "pyinstaller"
+        profile.evidence.append("PyInstaller/Python runtime markers present")
+        return
+    if (
+        b"system.private.corelib" in lower
+        and b"system.runtime" in lower
+    ):
+        profile.language = "csharp"
+        profile.compiler_family = "dotnet-aot"
+        profile.evidence.append(".NET NativeAOT/CoreLib markers present")
+        return
+    if b"mscoree.dll" in lower or b"_corexemain" in lower:
+        profile.language = "csharp"
+        profile.compiler_family = "dotnet"
+        profile.evidence.append("CLR/.NET managed entrypoint markers present")
+        return
+    if (
+        b"rust_begin_unwind" in lower
+        or b"core::panicking" in lower
+        or b"/rustc/" in lower
+    ):
+        profile.language = "rust"
+        profile.compiler_family = "rustc"
+        rustc_match = _RUSTC_COMMENT_RE.search(data)
+        if rustc_match:
+            profile.compiler_version = rustc_match.group(1)
+            profile.evidence.append(f"rustc version {profile.compiler_version}")
+        profile.evidence.append("Rust panic/runtime markers present")
+        return
+    if (
+        re.search(rb"go1\.\d+", sample)
+        and (b"runtime.main" in lower or b"runtime.goexit" in lower or b"gopclntab" in lower)
+    ):
+        profile.language = "go"
+        profile.compiler_family = "go"
+        go_match = re.search(rb"go1\.\d+(?:\.\d+)?", data)
+        if go_match:
+            profile.compiler_version = go_match.group().decode("ascii", errors="ignore")
+            profile.evidence.append(f"Go version {profile.compiler_version}")
+        profile.evidence.append("Go runtime/pclntab markers present")
+        return
+    if b"nimmain" in lower or b"/usr/lib/nim" in lower:
+        profile.language = "nim"
+        profile.compiler_family = "nim"
+        profile.evidence.append("Nim runtime/symbol markers present")
+        return
+    if b"zig" in lower and (b"ziglang" in lower or b"zig startup" in lower):
+        profile.language = "zig"
+        profile.compiler_family = "zig"
+        profile.evidence.append("Zig runtime markers present")
+        return
+    if re.search(rb"\bTForm\b", sample) and (b"borland" in lower or b"vcl" in lower):
+        profile.language = "delphi"
+        profile.compiler_family = "delphi"
+        profile.evidence.append("Delphi/VCL runtime markers present")
+        return
+    if b"pkg/prelude/bootstrap.js" in lower or (b"node.js" in lower and b"pkg" in lower):
+        profile.language = "javascript"
+        profile.compiler_family = "node-pkg"
+        profile.evidence.append("Node.js pkg runtime markers present")
+        return
+
+
+def _classify_text_artifact(data: bytes, printable_ratio: float) -> tuple[str, str, str] | None:
+    """Classify printable text artifacts that are not native binaries.
+
+    Ordered by marker strength: YARA's grammar is the most specific
+    (``rule <ident> {``), markup/PHP next, then Python (``def`` + ``import``
+    before PowerShell so Python scripts that *invoke* powershell stay
+    Python), then PowerShell, then generic JavaScript, then Verilog.
+    Returns ``(binary_format, language, evidence)`` when the bytes are
+    text, or ``None`` when the artifact should be treated as raw binary
+    data.
+    """
+    if printable_ratio < 0.9:
+        return None
+    sample = data[: min(len(data), 64 * 1024)]
+    lower = sample.lower()
+    if re.search(rb"\brule\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", sample):
+        return "text", "yara", "YARA rule source detected"
+    if b"<html" in lower or b"<!doctype html" in lower:
+        return "text", "html", "HTML document detected"
+    if b"<?php" in lower:
+        return "text", "php", "PHP source detected"
+    if b"def " in lower and b"import " in lower:
+        return "text", "python", "Python source detected"
+    if b"invoke-expression" in lower or b"powershell" in lower:
+        return "text", "powershell", "PowerShell script detected"
+    if lower.startswith(b"#!/usr/bin/env node") or (
+        b"function " in lower
+        and (b"var " in lower or b"=>" in lower or b"const " in lower or b"let " in lower)
+    ):
+        return "text", "javascript", "JavaScript source detected"
+    if b"module " in lower and (b"always @(" in lower or b"endmodule" in lower):
+        return "text", "verilog", "Verilog HDL source detected"
+    return "text", "unknown", f"printable ratio {printable_ratio:.2f}"
 
 
 def detect_build_profile(
@@ -257,6 +381,35 @@ def detect_build_profile(
         profile.architecture = "aarch64" if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"} else "x86_64"
     else:
         profile.binary_format = "raw"
+        # Text artifacts (source, scripts, markup) are not native binaries;
+        # neither is an unrecognized binary blob (firmware image, disk dump,
+        # encrypted section export). Both must be refused for C
+        # reconstruction, so neither may keep the default language="c".
+        sample_len = min(len(data), 4096)
+        printable = sum(
+            1
+            for byte in data[:sample_len]
+            if 32 <= byte < 127 or byte in (9, 10, 13)
+        )
+        ratio = (printable / sample_len) if sample_len else 0.0
+        classification = _classify_text_artifact(data, ratio)
+        if classification is not None:
+            binary_format, language, evidence = classification
+            profile.binary_format = binary_format
+            profile.language = language
+            profile.evidence.append(evidence)
+        else:
+            profile.language = "unknown"
+            profile.evidence.append(
+                "unrecognized binary blob; no ELF/PE/Mach-O header, not text"
+            )
+
+    if profile.binary_format in {"raw", "text"}:
+        # Text artifacts and unknown blobs never get runtime-marker
+        # overrides: an HTML page mentioning "pyinstaller" is still HTML.
+        return profile
+
+    _detect_language_hints(data, profile)
 
     # Cross-check with existing CompilerPersonalityDetector when still unknown
     if profile.compiler_family == "unknown":
@@ -337,6 +490,14 @@ def candidate_profiles(
                 _add(exe, fam)
 
     if not compilers:
+        # Never fall back to a native compiler for a foreign binary format or
+        # architecture: a PE32 target compiled as host ELF is not evidence, and
+        # neither is an ARM/RISC-V ELF compiled as host x86-64.
+        if (
+            profile.binary_format in {"pe", "macho"}
+            or profile.architecture not in {host, "unknown"}
+        ):
+            return []
         # Last-resort fallback to whatever gcc/clang exists
         for exe, fam in (("gcc", "gcc"), ("clang", "clang")):
             _add(exe, fam)

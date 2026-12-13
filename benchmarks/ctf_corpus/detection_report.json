@@ -1,0 +1,283 @@
+[
+  {
+    "name": "frog",
+    "path": "benchmarks/ctf_corpus/flare_frog/frog.exe",
+    "sha256": "56540de243f437d9a5012b5ccdfcd5521755d60b68e9465d0d674461a6ff3561",
+    "bytes": 12966519,
+    "expected_language": "python",
+    "expected_protection": [
+      "pyinstaller"
+    ],
+    "expected_format_arch": "pe/i386",
+    "detected_format": "pe",
+    "detected_arch": "i386",
+    "detected_language": "python",
+    "detected_compiler": "pyinstaller",
+    "detected_stripped": true,
+    "packing_strength": 0.965,
+    "packing_family": "pyinstaller",
+    "packing_signals": [
+      {
+        "name": "high-entropy-section",
+        "note": ".rsrc entropy=7.35"
+      },
+      {
+        "name": "raw-vs-virtual-expansion",
+        "note": ".data vsize=18644 vs raw=3072"
+      },
+      {
+        "name": "overlay-anomaly",
+        "note": "12677239 bytes after last section"
+      },
+      {
+        "name": "runtime-packer-pyinstaller",
+        "note": "PyInstaller/Python self-extracting runtime"
+      }
+    ],
+    "evidence": [
+      "PE COFF symbol table entries=0",
+      "PE MSVC runtime markers present",
+      "PyInstaller/Python runtime markers present"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "checksum",
+    "path": "benchmarks/ctf_corpus/flare_checksum/checksum.exe",
+    "sha256": "9a08155ddcd2b88164a9661fa19c491e6e4f6331d8b17851497eaaca7d765580",
+    "bytes": 2490368,
+    "expected_language": "go",
+    "expected_protection": [
+      "",
+      "go-runtime"
+    ],
+    "expected_format_arch": "pe/x86_64",
+    "detected_format": "pe",
+    "detected_arch": "x86_64",
+    "detected_language": "go",
+    "detected_compiler": "go",
+    "detected_stripped": false,
+    "packing_strength": 0.15,
+    "packing_family": "go-runtime",
+    "packing_signals": [
+      {
+        "name": "high-entropy-section",
+        "note": ".data entropy=7.69"
+      },
+      {
+        "name": "high-entropy-section",
+        "note": "/19 entropy=7.99"
+      },
+      {
+        "name": "high-entropy-section",
+        "note": "/32 entropy=7.92"
+      },
+      {
+        "name": "high-entropy-section",
+        "note": "/65 entropy=7.99"
+      },
+      {
+        "name": "high-entropy-section",
+        "note": "/78 entropy=7.99"
+      },
+      {
+        "name": "high-entropy-section",
+        "note": "/90 entropy=7.78"
+      },
+      {
+        "name": "runtime-image-go",
+        "note": "Go runtime image; section entropy is not a packer signal"
+      }
+    ],
+    "evidence": [
+      "PE COFF symbol table entries=2327",
+      "Go version go1.22.2",
+      "Go runtime/pclntab markers present"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "fullspeed",
+    "path": "benchmarks/ctf_corpus/flare_fullspeed/fullspeed.exe",
+    "sha256": "01b6d660cf72bf04cf75f7cbb4ffaffa7e2a44a48a82d3da50bbb56fe634c69e",
+    "bytes": 2031616,
+    "expected_language": "csharp",
+    "expected_protection": [
+      "",
+      "dotnet-aot"
+    ],
+    "expected_format_arch": "pe/x86_64",
+    "detected_format": "pe",
+    "detected_arch": "x86_64",
+    "detected_language": "csharp",
+    "detected_compiler": "dotnet-aot",
+    "detected_stripped": true,
+    "packing_strength": 0.15,
+    "packing_family": "dotnet-aot",
+    "packing_signals": [
+      {
+        "name": "raw-vs-virtual-expansion",
+        "note": ".data vsize=62680 vs raw=7168"
+      },
+      {
+        "name": "import-table-present",
+        "note": "import table found; only 1-8 resolved imports typical of packing"
+      },
+      {
+        "name": "tls-callbacks",
+        "note": "TLS callback table present (protector classes use it)"
+      },
+      {
+        "name": "runtime-image-dotnet-aot",
+        "note": ".NET NativeAOT runtime image; section entropy is not a packer signal"
+      }
+    ],
+    "evidence": [
+      "PE COFF symbol table entries=0",
+      ".NET NativeAOT/CoreLib markers present"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "x86perm",
+    "path": "benchmarks/ctf_corpus/google_x86perm.bin",
+    "sha256": "f6237ff2714f0e1866e7a11423e3198e8ed5e3f4dfabbe9145b70a3180bb04a2",
+    "bytes": 31800,
+    "expected_language": "c",
+    "expected_protection": [
+      "encrypted"
+    ],
+    "expected_format_arch": "elf/x86_64",
+    "detected_format": "elf",
+    "detected_arch": "x86_64",
+    "detected_language": "c",
+    "detected_compiler": "gcc",
+    "detected_stripped": false,
+    "packing_strength": 0.719,
+    "packing_family": "encrypted",
+    "packing_signals": [
+      {
+        "name": "nonstandard-executable-section",
+        "note": "encrypted executable entropy=5.75"
+      }
+    ],
+    "evidence": [
+      "ELF e_type=3 (PIE/DSO), arch=x86_64",
+      ".comment matched gcc 13.2.0",
+      "frame pointers omitted -> prioritizing -O2/-O1/-Os"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "aray",
+    "path": "benchmarks/ctf_corpus/flare_aray/aray.yara",
+    "sha256": "0e84050aa2884d7fb6bf1dd5ef145adad5f060d2d2a64d64d553bc0ef12e3cd5",
+    "bytes": 14343,
+    "expected_language": "yara",
+    "expected_protection": [
+      ""
+    ],
+    "expected_format_arch": "text/unknown",
+    "detected_format": "text",
+    "detected_arch": "unknown",
+    "detected_language": "yara",
+    "detected_compiler": "unknown",
+    "detected_stripped": null,
+    "packing_strength": 0.0,
+    "packing_family": "",
+    "packing_signals": [],
+    "evidence": [
+      "YARA rule source detected"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "mememaker",
+    "path": "benchmarks/ctf_corpus/flare_mememaker3000/mememaker3000.html",
+    "sha256": "dcaf4f48a1701d56d8984ec6c285d4ad80acb01adbd8832031bb7dfdfb499387",
+    "bytes": 2460402,
+    "expected_language": "html",
+    "expected_protection": [
+      ""
+    ],
+    "expected_format_arch": "text/unknown",
+    "detected_format": "text",
+    "detected_arch": "unknown",
+    "detected_language": "html",
+    "detected_compiler": "unknown",
+    "detected_stripped": null,
+    "packing_strength": 0.0,
+    "packing_family": "",
+    "packing_signals": [],
+    "evidence": [
+      "HTML document detected"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "clearlyfake",
+    "path": "benchmarks/ctf_corpus/flare_clearlyfake/clearlyfake.js",
+    "sha256": "79d0900e576b931e4eab61a09cb161051fff13e198962f739d6afa935277b647",
+    "bytes": 3092,
+    "expected_language": "javascript",
+    "expected_protection": [
+      ""
+    ],
+    "expected_format_arch": "text/unknown",
+    "detected_format": "text",
+    "detected_arch": "unknown",
+    "detected_language": "javascript",
+    "detected_compiler": "unknown",
+    "detected_stripped": null,
+    "packing_strength": 0.0,
+    "packing_family": "",
+    "packing_signals": [],
+    "evidence": [
+      "JavaScript source detected"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  },
+  {
+    "name": "ilovecrackmes",
+    "path": "benchmarks/ctf_corpus/gctf_ilovecrackmes",
+    "sha256": "c5d0dcfe7fae0f699b1bbcc0240f609fbbcdf0eb85c3e7826207c8655c82e266",
+    "bytes": 4819248,
+    "expected_language": "cpp",
+    "expected_protection": [
+      ""
+    ],
+    "expected_format_arch": "elf/x86_64",
+    "detected_format": "elf",
+    "detected_arch": "x86_64",
+    "detected_language": "cpp",
+    "detected_compiler": "gcc",
+    "detected_stripped": true,
+    "packing_strength": 0.0,
+    "packing_family": "",
+    "packing_signals": [],
+    "evidence": [
+      "ELF e_type=3 (PIE/DSO), arch=x86_64",
+      "no .symtab section (stripped)",
+      ".comment matched gcc 13.2.0",
+      "C++ mangled/runtime symbols detected",
+      "frame pointers omitted -> prioritizing -O2/-O1/-Os"
+    ],
+    "language_pass": true,
+    "protection_pass": true,
+    "format_pass": true
+  }
+]

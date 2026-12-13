@@ -26,7 +26,9 @@ Every edge has:
 from __future__ import annotations
 
 import json
+import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -57,6 +59,8 @@ EDGE_KINDS = {
     "imports",           # import node -> function node (IAT slot)
     "exports",           # program -> export node
     "references",        # generic xref used when a finer edge is unavailable
+    "aliases",           # symbol/function alias relation
+    "resolves",          # import -> resolved local stub
     "symbolic_constraint", # function -> constraint node (from symbolic probe)
     "proves_reachable",  # constraint -> block/instruction node it proves reachable
     "writes_to",         # instruction -> memory region written
@@ -97,20 +101,43 @@ class Edge:
         return d
 
 
+def _symbol_key(name: Any) -> str:
+    """Normalize an import/callee symbol for cross-engine matching."""
+    text = str(name or "").strip().lower()
+    text = text.split("@@", 1)[0]
+    text = text[1:] if text.startswith(".") else text
+    text = re.sub(r"^(?:__imp_|j_|thunk_|plt_|sym\.imp\.|imp\.)", "", text)
+    text = re.sub(r"^_+", "", text)
+    text = re.sub(r"@(?:plt|got|iat)$", "", text)
+    text = re.sub(r"@\d+$", "", text)
+    return text
+
+
 def _norm_addr(a: Any) -> str:
-    """Normalize an address to a hex string."""
+    """Normalize an address to a canonical ``0x`` hex string.
+
+    Handles Ghidra ``ram:00000120``/``addr(...)`` forms and zero-padded hex
+    without a ``0x`` prefix, which IDA/Ghidra exports and analyst notes use
+    routinely.  Previously ``int("00403f00", 16)`` was fine but the graph's
+    lookup path compared the raw string, so zero-padded addresses silently
+    missed.
+    """
     if a is None or a == "":
         return "0x0"
     try:
         if isinstance(a, int):
             return f"0x{a & 0xFFFFFFFFFFFFFFFF:x}"
         if isinstance(a, str):
-            if a.startswith("0x"):
-                return f"0x{int(a, 16) & 0xFFFFFFFFFFFFFFFF:x}"
-            if a.strip().lower().startswith("addr("):
-                # Ghidra's toString for Address may produce "addr(...)"
-                a = a.strip().lower().replace("addr(", "").replace(")", "")
-            return f"0x{int(a, 16) & 0xFFFFFFFFFFFFFFFF:x}"
+            text = a.strip()
+            lowered = text.lower()
+            if lowered.startswith("ram:"):
+                text = text[4:].strip()
+            elif lowered.startswith("addr(") and lowered.endswith(")"):
+                text = text[5:-1].strip()
+            if text.lower().startswith("0x"):
+                text = text[2:]
+            if text:
+                return f"0x{int(text, 16) & 0xFFFFFFFFFFFFFFFF:x}"
     except Exception:
         pass
     return str(a)
@@ -150,6 +177,7 @@ class AnalysisGraph:
     def __init__(self) -> None:
         self._nodes: dict[str, Node] = {}
         self._edges: list[Edge] = []
+        self._edge_keys: set[tuple[str, str, str, str]] = set()
         self._outgoing: dict[str, list[Edge]] = {}
         self._incoming: dict[str, list[Edge]] = {}
         self.metadata: dict[str, Any] = {}
@@ -175,6 +203,10 @@ class AnalysisGraph:
     def add_edge(self, edge: Edge) -> Edge:
         if edge.src not in self._nodes or edge.dst not in self._nodes:
             raise KeyError(f"edge references unknown nodes: {edge.src} -> {edge.dst}")
+        key = (edge.src, edge.dst, edge.kind, str(edge.address or ""))
+        if key in self._edge_keys:
+            return edge
+        self._edge_keys.add(key)
         self._edges.append(edge)
         self._outgoing.setdefault(edge.src, []).append(edge)
         self._incoming.setdefault(edge.dst, []).append(edge)
@@ -275,6 +307,32 @@ class AnalysisGraph:
             props = {k: v for k, v in fn.items() if k not in ("name", "entry")}
             self.add_node(Node(id=fn_id, kind="function", address=addr, name=fn.get("name"), properties=props))
             self.add_edge(Edge(src=program_id, dst=fn_id, kind="contains"))
+            for ins in fn.get("disassembly", []) or []:
+                if not isinstance(ins, dict):
+                    continue
+                ins_addr = _norm_addr(ins.get("address"))
+                if ins_addr == "0x0":
+                    continue
+                ins_id = _node_id("instruction", ins_addr)
+                ins_props = {
+                    "mnemonic": ins.get("mnemonic") or "nop",
+                    "operands": ins.get("operands") or "",
+                    "bytes": ins.get("bytes") or "",
+                    "text": ins.get("text") or "",
+                    "size": ins.get("size") or 0,
+                }
+                if ins.get("comment"):
+                    ins_props["comment"] = ins.get("comment")
+                self.add_node(
+                    Node(
+                        id=ins_id,
+                        kind="instruction",
+                        address=ins_addr,
+                        name=ins_props["mnemonic"],
+                        properties=ins_props,
+                    )
+                )
+                self.add_edge(Edge(src=fn_id, dst=ins_id, kind="contains"))
         self._rebuild_function_indexes()
 
         # Identify all function-address arguments originating in a startup
@@ -422,16 +480,35 @@ class AnalysisGraph:
         self._recover_cold_exception_edges()
 
         # Imports
+        import_ids: dict[str, str] = {}
         for imp in data.get("imports", []) or []:
             name = imp.get("name") or imp.get("symbol") or "unknown"
             imp_id = _node_id("import", None, name)
             props = {k: v for k, v in imp.items() if k != "name"}
             self.add_node(Node(id=imp_id, kind="import", address=None, name=name, properties=props))
             self.add_edge(Edge(src=program_id, dst=imp_id, kind="imports"))
+            import_ids.setdefault(_symbol_key(name), imp_id)
             # Link to local function/PLT stub if name matches a local function
             target_id = self._find_function_by_name_or_addr(name)
             if target_id:
                 self.add_edge(Edge(src=imp_id, dst=target_id, kind="references", properties={"resolved": True}))
+
+        # Link callers to imported functions.  Without this, import nodes have
+        # only program->import and import->stub edges, so `SinkHunter`'s
+        # call-graph reachability reports every imported sink as unreachable.
+        for fn in data.get("functions", []) or []:
+            fn_id = _node_id("function", _norm_addr(fn.get("entry")), fn.get("name"))
+            for callee in fn.get("callees", []) or []:
+                imp_id = import_ids.get(_symbol_key(callee))
+                if imp_id and imp_id != fn_id:
+                    self.add_edge(
+                        Edge(
+                            src=fn_id,
+                            dst=imp_id,
+                            kind="calls",
+                            properties={"callee_name": callee, "import": True},
+                        )
+                    )
 
         # Exports
         for exp in data.get("exports", []) or []:
@@ -855,13 +932,131 @@ class AnalysisGraph:
 
     def to_json(self) -> dict[str, Any]:
         return {
+            "schema_version": 1,
             "metadata": self.metadata,
             "nodes": [n.as_dict() for n in self._nodes.values()],
             "edges": [e.as_dict() for e in self._edges],
         }
 
     def save_json(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_json(), indent=2, default=str), encoding="utf-8")
+        target = Path(path)
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex[:12]}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(self.to_json(), indent=2, default=str), encoding="utf-8"
+            )
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+    def save_sqlite(self, path: str | Path) -> None:
+        """Persist a queryable graph snapshot (nodes/edges + indexes).
+
+        The JSON document remains the audit artifact; this SQLite form is for
+        analysts and agents that need "callers of X" without loading the whole
+        graph into Python.
+        """
+        import sqlite3
+
+        target = Path(path)
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex[:12]}.tmp")
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            conn = sqlite3.connect(temporary)
+            try:
+                self._populate_sqlite(conn)
+            finally:
+                conn.close()
+            descriptor = os.open(temporary, os.O_RDWR)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, target)
+        except BaseException:
+            # Never leak a half-written snapshot on failure.
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _populate_sqlite(self, conn) -> None:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE nodes ("
+            "id TEXT PRIMARY KEY, kind TEXT NOT NULL, address TEXT, name TEXT, "
+            "properties TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE edges ("
+            "src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, "
+            "address TEXT NOT NULL, properties TEXT NOT NULL, "
+            "PRIMARY KEY (src, dst, kind, address))"
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?,?)",
+            [
+                ("schema_version", "2"),
+                ("pointer_size", str(self.metadata.get("pointer_size") or "")),
+                (
+                    "executable_format",
+                    str(self.metadata.get("executable_format") or ""),
+                ),
+                ("program_id", str(self.metadata.get("program_id") or "")),
+                ("sha256", str(self.metadata.get("sha256") or "")),
+                ("md5", str(self.metadata.get("md5") or "")),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO nodes(id, kind, address, name, properties) VALUES (?,?,?,?,?)",
+            [
+                (
+                    node.id,
+                    node.kind,
+                    node.address,
+                    node.name,
+                    json.dumps(node.properties, default=str),
+                )
+                for node in self._nodes.values()
+            ],
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO edges(src, dst, kind, address, properties) "
+            "VALUES (?,?,?,?,?)",
+            [
+                (
+                    edge.src,
+                    edge.dst,
+                    edge.kind,
+                    # SQLite treats NULLs as distinct in PK columns, so
+                    # addressless edges would defeat dedup; store "".
+                    edge.address or "",
+                    json.dumps(edge.properties, default=str),
+                )
+                for edge in self._edges
+            ],
+        )
+        for statement in (
+            "CREATE INDEX nodes_kind ON nodes(kind)",
+            "CREATE INDEX nodes_name ON nodes(name)",
+            "CREATE INDEX nodes_address ON nodes(address)",
+            "CREATE INDEX edges_src_kind ON edges(src, kind)",
+            "CREATE INDEX edges_dst_kind ON edges(dst, kind)",
+            "CREATE INDEX edges_kind ON edges(kind)",
+        ):
+            conn.execute(statement)
+        conn.commit()
 
     @classmethod
     def load_json(cls, path: str | Path) -> "AnalysisGraph":

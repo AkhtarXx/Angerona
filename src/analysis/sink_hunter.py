@@ -33,6 +33,8 @@ _DEFAULT_SINKS = {
             "wcscpy", "wcsncpy", "memcpy", "memmove", "bcopy",
             "gets",
             "recv", "recvfrom",
+            "lstrcpyA", "lstrcpyW", "lstrcatA", "lstrcatW",
+            "RtlCopyMemory", "CopyMemory", "StrCpyA", "StrCpyW",
         ],
         "description": "Potential memory corruption / overflow",
         "severity": "HIGH",
@@ -40,6 +42,7 @@ _DEFAULT_SINKS = {
     "bounded_memory_copy": {
         "names": [
             "snprintf", "vsnprintf", "strncpy", "strncat", "fgets", "fread",
+            "_snprintf", "_vsnprintf", "memcpy_s", "strcpy_s", "strncpy_s",
         ],
         "description": "Bounded copy; still vulnerable if size miscalculated",
         "severity": "MEDIUM",
@@ -56,6 +59,7 @@ _DEFAULT_SINKS = {
         "names": [
             "printf", "fprintf", "sprintf", "snprintf", "vsprintf",
             "vfprintf", "vprintf", "wprintf", "__printf_chk", "__fprintf_chk",
+            "wsprintfA", "wsprintfW", "_snprintf", "_vsnprintf", "sprintf_s",
         ],
         "description": "Potential format-string vulnerability",
         "severity": "HIGH",
@@ -224,9 +228,8 @@ class SinkHunter:
             if d.get("kind") != "export":
                 continue
             for target in self.graph.g.successors(n):
-                edge = self.graph.g.edges[n, target]
                 if (
-                    edge.get("kind") != "resolves"
+                    "resolves" not in self.graph._pair_kinds(n, target)
                     or self.graph.g.nodes[target].get("kind") != "function"
                     or self.graph.is_library(target)
                 ):
@@ -257,7 +260,7 @@ class SinkHunter:
         for n in self.graph.function_nodes():
             call_predecessors = [
                 pred for pred in self.graph.g.predecessors(n)
-                if self.graph.g.edges[pred, n].get("kind") == "calls"
+                if "calls" in self.graph._pair_kinds(pred, n)
             ]
             if call_predecessors:
                 continue
@@ -283,6 +286,7 @@ class SinkHunter:
         name = name[1:] if name.startswith(".") else name
         name = re.sub(r"^__imp_", "", name, flags=re.IGNORECASE)
         name = re.sub(r"^(?:j_|thunk_|plt_|sym\.imp\.|imp\.)", "", name, flags=re.IGNORECASE)
+        name = re.sub(r"^_+", "", name)
         name = re.sub(r"^\w+:\s*", "", name)  # namespace prefixes
         name = re.sub(r"\s+\(.*$", "", name)    # signature trailers
         return name.lower()

@@ -32,6 +32,9 @@ import json
 import re
 import struct
 import zlib
+
+# Upper bound for the decompressed `.dep-v0` cargo-auditable JSON payload.
+_MAX_DEP_V0_BYTES = 8 * 1024 * 1024
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -288,7 +291,16 @@ def recover_rust_metadata(
             ef = ELFFile(io.BytesIO(data))
             dep_sec = ef.get_section_by_name(".dep-v0")
             if dep_sec is not None:
-                raw_json = zlib.decompress(dep_sec.data()).decode("utf-8", errors="ignore")
+                # Bound the decompression: a malicious section must not be
+                # able to OOM the triage by expanding to gigabytes.
+                bounded = zlib.decompressobj().decompress(
+                    dep_sec.data(), _MAX_DEP_V0_BYTES
+                )
+                if not bounded:
+                    raise ValueError(".dep-v0 decompression produced no data")
+                if len(bounded) >= _MAX_DEP_V0_BYTES:
+                    raise ValueError(".dep-v0 decompression exceeds bounded size")
+                raw_json = bounded.decode("utf-8", errors="ignore")
                 parsed = json.loads(raw_json)
                 if isinstance(parsed, dict) and isinstance(parsed.get("packages"), list):
                     auditable_deps = parsed["packages"]
@@ -586,6 +598,8 @@ def recover_macho_runtime_metadata(binary_path: str | Path) -> MachORuntimeRepor
         if cmdsize < 8 or cmd_off + cmdsize > len(data):
             break
         if cmd == 0x19:  # LC_SEGMENT_64
+            if cmdsize < 72:
+                break
             nsects = struct.unpack_from("<I", data, cmd_off + 64)[0]
             s_off = cmd_off + 72
             for _s in range(min(nsects, 256)):

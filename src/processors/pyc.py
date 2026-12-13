@@ -64,13 +64,18 @@ class PycVersion:
 
 # Real CPython .pyc 4-byte magics. Layout: bytes 0-1 = version-dependent word,
 # bytes 2-3 = 0x0d 0x0a (\r\n). The dict pins opcode/cache layout per CPython release.
+# Verified against CPython's importlib._bootstrap_external.MAGIC_NUMBER table:
+# 3.7=3394(0x0D42), 3.8=3413(0x0D55), 3.9=3425(0x0D61), 3.10=3439(0x0D6F),
+# 3.11=3495(0x0DA7), 3.12=3531(0x0DCB), 3.13=3571(0x0DF3).
 PYC_MAGICS = {
+    b"\x42\x0d\x0d\x0a": "pyc-37",    # CPython 3.7 (magic 3394)
+    b"\x55\x0d\x0d\x0a": "pyc-38",    # CPython 3.8 (magic 3413)
+    b"\x61\x0d\x0d\x0a": "pyc-39",    # CPython 3.9 (magic 3425)
+    b"\x6f\x0d\x0d\x0a": "pyc-310",   # CPython 3.10 (magic 3439)
     b"\xa7\x0d\x0d\x0a": "pyc-311",   # CPython 3.11 (magic 3495)
-    b"\x42\x0d\x0d\x0a": "pyc-38",    # CPython 3.8
-    b"\x6f\x0d\x0d\x0a": "pyc-310",   # CPython 3.10
-    b"\x61\x0d\x0d\x0a": "pyc-39",    # CPython 3.9
-    b"\x0d\x0d\x0d\x0a": "pyc-312",   # CPython 3.12
-    b"\x55\x0d\x0d\x0a": "pyc-313",   # CPython 3.13
+    b"\xcb\x0d\x0d\x0a": "pyc-312",   # CPython 3.12 (magic 3531)
+    b"\xf3\x0d\x0d\x0a": "pyc-313",   # CPython 3.13 (magic 3571)
+    b"\x2b\x0e\x0d\x0a": "pyc-314",   # CPython 3.14 (magic 3607)
 }
 
 

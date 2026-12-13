@@ -51,6 +51,26 @@ def _open_beneath(root: Path, relative: str):
         or candidate.as_posix() != relative
     ):
         raise AuditReadinessError(f"unsafe export artifact path: {relative!r}")
+    if os.name == "nt":
+        path = root.joinpath(*parts)
+        try:
+            if path.is_symlink():
+                raise AuditReadinessError(
+                    f"export artifact is a symlink: {relative}"
+                )
+            handle = path.open("rb")
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                handle.close()
+                raise AuditReadinessError(
+                    f"export artifact is not a regular file: {relative}"
+                )
+            return handle
+        except AuditReadinessError:
+            raise
+        except OSError as exc:
+            raise AuditReadinessError(
+                f"cannot safely open export artifact {relative}: {exc}"
+            ) from exc
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
     descriptors: list[int] = []

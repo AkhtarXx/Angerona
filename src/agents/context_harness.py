@@ -1271,8 +1271,12 @@ def _read_checkpoint_artifact(
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
     )
-    descriptor = os.open(path.name, flags, dir_fd=store.dir_fd)
+    if os.name == "nt":
+        descriptor = os.open(store.file_path(path.name), flags)
+    else:
+        descriptor = os.open(path.name, flags, dir_fd=store.dir_fd)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
@@ -1315,7 +1319,11 @@ def _read_checkpoint_artifact(
             after.st_ctime_ns,
         )
         try:
-            live = os.stat(path.name, dir_fd=store.dir_fd, follow_symlinks=False)
+            live = (
+                os.stat(store.file_path(path.name), follow_symlinks=False)
+                if os.name == "nt"
+                else os.stat(path.name, dir_fd=store.dir_fd, follow_symlinks=False)
+            )
         except OSError as exc:
             raise ValueError("context recovery artifact path changed during validation") from exc
         if (

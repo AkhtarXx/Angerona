@@ -226,6 +226,56 @@ def _sha256_file_beneath(
     """Hash one regular workspace file without following any path symlink."""
 
     parts = _canonical_relative_path(relative)
+    if os.name == "nt":
+        path = root.joinpath(*parts)
+        try:
+            if path.is_symlink():
+                raise AuditStateError(
+                    f"critical artifact is a symlink: {relative}"
+                )
+            with path.open("rb") as handle:
+                initial = os.fstat(handle.fileno())
+                if not stat.S_ISREG(initial.st_mode):
+                    raise AuditStateError(
+                        f"critical artifact is not a regular file: {relative}"
+                    )
+                expected = int(initial.st_size)
+                if expected > _MAX_IDENTITY_INPUT_BYTES:
+                    raise AuditStateError(
+                        f"identity input exceeds size limit: {relative}"
+                    )
+                if expected_size is not None and expected != expected_size:
+                    raise AuditStateError(
+                        f"identity input size changed before hashing: {relative}"
+                    )
+                digest = hashlib.sha256()
+                size = 0
+                while size <= expected:
+                    chunk = handle.read(min(1024 * 1024, expected - size + 1))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > expected:
+                        raise AuditStateError(
+                            f"identity input grew while hashing: {relative}"
+                        )
+                    digest.update(chunk)
+                final = os.fstat(handle.fileno())
+                if size != expected or final.st_size != expected:
+                    raise AuditStateError(
+                        f"identity input changed while hashing: {relative}"
+                    )
+                return digest.hexdigest(), size
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise AuditStateError(f"required critical artifact is missing: {relative}")
+        except AuditStateError:
+            raise
+        except OSError as exc:
+            raise AuditStateError(
+                f"cannot safely open critical artifact {relative}: {exc}"
+            ) from exc
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
     descriptors: list[int] = []
@@ -303,6 +353,48 @@ def _read_file_beneath(root: Path, relative: str) -> bytes:
     """
 
     parts = _canonical_relative_path(relative)
+    if os.name == "nt":
+        path = root.joinpath(*parts)
+        try:
+            if path.is_symlink():
+                raise AuditStateError(f"workspace file is a symlink: {relative}")
+            with path.open("rb") as handle:
+                initial = os.fstat(handle.fileno())
+                if not stat.S_ISREG(initial.st_mode):
+                    raise AuditStateError(
+                        f"workspace file is not a regular file: {relative}"
+                    )
+                expected = int(initial.st_size)
+                if expected > _MAX_IDENTITY_INPUT_BYTES:
+                    raise AuditStateError(
+                        f"workspace file exceeds size limit: {relative}"
+                    )
+                chunks: list[bytes] = []
+                size = 0
+                while size <= expected:
+                    chunk = handle.read(min(1024 * 1024, expected - size + 1))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > expected:
+                        raise AuditStateError(
+                            f"workspace file grew while reading: {relative}"
+                        )
+                    chunks.append(chunk)
+                final = os.fstat(handle.fileno())
+                if size != expected or final.st_size != expected:
+                    raise AuditStateError(
+                        f"workspace file changed while reading: {relative}"
+                    )
+                return b"".join(chunks)
+        except FileNotFoundError:
+            raise AuditStateError(f"required workspace file is missing: {relative}")
+        except AuditStateError:
+            raise
+        except OSError as exc:
+            raise AuditStateError(
+                f"cannot safely open workspace file {relative}: {exc}"
+            ) from exc
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
     descriptors: list[int] = []
@@ -1364,6 +1456,45 @@ class AuditStateStore:
 
         if self._lease_fd is not None:
             return
+        if os.name == "nt":
+            import msvcrt
+
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(self.store.path / _LEASE_NAME, flags, 0o600)
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode):
+                    raise AuditLeaseError("audit lease is not a regular file")
+                if info.st_size == 0:
+                    os.write(descriptor, b"\0")
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    raise AuditLeaseError("audit workspace is already active") from exc
+                lease = _canonical_bytes({
+                    "pid": os.getpid(),
+                    "host": socket.gethostname(),
+                    "acquired_ns": time.time_ns(),
+                })
+                os.ftruncate(descriptor, 0)
+                view = memoryview(lease)
+                while view:
+                    written = os.write(descriptor, view)
+                    view = view[written:]
+                os.fsync(descriptor)
+                self._lease_fd = descriptor
+                descriptor = -1
+                self.observability.emit(
+                    component="audit_state",
+                    category="lease",
+                    action="acquired",
+                    attributes={"pid": os.getpid(), "host": socket.gethostname()},
+                )
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+            return
         try:
             import fcntl
         except ImportError as exc:  # pragma: no cover - supported runtime is POSIX
@@ -1402,6 +1533,24 @@ class AuditStateStore:
                 os.close(descriptor)
 
     def lease_active(self) -> bool:
+        if os.name == "nt":
+            import msvcrt
+
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(self.store.path / _LEASE_NAME, flags, 0o600)
+            try:
+                if os.fstat(descriptor).st_size == 0:
+                    os.write(descriptor, b"\0")
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                return False
+            finally:
+                os.close(descriptor)
         try:
             import fcntl
         except ImportError:  # pragma: no cover
@@ -1419,12 +1568,18 @@ class AuditStateStore:
             os.close(descriptor)
 
     def release_lease(self) -> None:
-        if self._lease_fd is None:
+        if getattr(self, "_lease_fd", None) is None:
             return
         try:
-            import fcntl
+            if os.name == "nt":
+                import msvcrt
 
-            fcntl.flock(self._lease_fd, fcntl.LOCK_UN)
+                os.lseek(self._lease_fd, 0, os.SEEK_SET)
+                msvcrt.locking(self._lease_fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._lease_fd, fcntl.LOCK_UN)
         finally:
             os.close(self._lease_fd)
             self._lease_fd = None
@@ -1507,7 +1662,9 @@ class AuditStateStore:
 
     def close(self) -> None:
         self.release_lease()
-        self.store.close()
+        store = getattr(self, "store", None)
+        if store is not None:
+            store.close()
 
     def __enter__(self) -> "AuditStateStore":
         return self
@@ -1518,5 +1675,5 @@ class AuditStateStore:
     def __del__(self) -> None:
         try:
             self.close()
-        except OSError:
+        except (AttributeError, OSError):
             pass

@@ -15,6 +15,8 @@ class TargetSnapshotError(RuntimeError):
 
 
 def _fsync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
     descriptor = os.open(
         path,
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),

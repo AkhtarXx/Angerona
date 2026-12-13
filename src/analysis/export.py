@@ -26,7 +26,6 @@ import shutil
 import stat
 import tempfile
 import uuid
-import fcntl
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +36,23 @@ from .scan_injection import scan_strings_file
 _AUTO_ANCHOR_RESOLUTION = object()
 
 
+def _lock_exclusive(descriptor: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+
 def _fsync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
     descriptor = os.open(
         path,
         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -69,7 +84,8 @@ def _fsync_export_tree(root: Path) -> None:
                     raise RuntimeError(
                         f"export staging artifact is not a regular file: {path}"
                     )
-                os.fsync(descriptor)
+                if os.name != "nt":
+                    os.fsync(descriptor)
             finally:
                 os.close(descriptor)
     for directory in reversed(directories):
@@ -250,7 +266,7 @@ def _export_analysis_into(engine, binary: str, dest: str | Path, *,
             "summary": anchor_report.get("summary", {}),
         },
         "files": sorted(
-            str(p.relative_to(dest))
+            p.relative_to(dest).as_posix()
             for p in dest.rglob("*")
             if p.is_file() and p.name != LEDGER_FILENAME
         ),
@@ -304,7 +320,7 @@ def export_analysis(engine, binary: str, dest: str | Path, *,
         os.close(lock_fd)
         raise RuntimeError("export transaction lock is not a stable regular file")
     with os.fdopen(lock_fd, "a+b") as lock_handle:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        _lock_exclusive(lock_handle.fileno())
         if not destination.exists() and backup.is_dir() and not backup.is_symlink():
             os.replace(backup, destination)
             _fsync_directory(destination.parent)

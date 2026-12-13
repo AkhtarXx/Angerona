@@ -95,13 +95,22 @@ class AsanProxyReport:
 
 
 def _mk_harness(unit_src: str) -> str:
-    """Auto-main stub when the reconstruction has no main (BinDiff-gate style)."""
+    """Auto-main stub that actually invokes the reconstructed function.
+
+    The previous harness only referenced the function designator, so ASan/UBSan
+    could never observe a fault.  We call it with zero-valued arguments; this is
+    a smoke harness, not a typed generator.
+    """
     if re.search(r"\bint\s+main\s*\(", unit_src):
         return unit_src
-    func = re.search(r"\b(A-Za-z_|a-zA-Z_][\w]*)\s*\([^)]*\)\s*\{", unit_src)
+    func = re.search(r"\b([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", unit_src)
     if func and func.group(1) != "main":
-        return (unit_src + f"\n\nint main(int argc, char **argv) {{\n"
-                f"  (void)argc; (void)argv; (void){func.group(1)};\n"
+        params = func.group(2).strip()
+        args = "" if params in {"", "void"} else ", ".join(
+            "0" for _ in params.split(",")
+        )
+        return (unit_src + f"\n\nint main(void) {{\n"
+                f"  (void){func.group(1)}({args});\n"
                 f"  return 0;\n}}\n")
     return unit_src + "\nint main(void) { return 0; }\n"
 
@@ -258,7 +267,7 @@ def fuzz_reconstruction_with_asan(
             report.crashers += 1
             kind_lower = kind.lower()
             status = "crash_confirmed" if any(k in kind_lower for k in _VULN_KINDS) \
-                else "crash_confirmed"  # any sanitizer signal is a confirmation
+                else "sanitizer_signal"
             report.units.append(AsanFinding(
                 unit=name, status=status, sanitizer_kind=kind,
                 pc_or_function=blame, exit_code=rc,

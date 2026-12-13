@@ -338,21 +338,52 @@ def _genericize_operands(operands: str) -> str:
     return " ".join(tokens)
 
 
-def _normalize_disasm(disasm: list[str] | str) -> str:
-    """Normalize a disassembly block into a sequence of generic mnemonics+operands."""
+def _normalize_disasm(disasm: list[str] | str | list[dict]) -> str:
+    """Normalize a disassembly block into a sequence of generic mnemonics+operands.
+
+    Accepts three input shapes:
+
+    - raw text (one instruction per line, optionally address-prefixed);
+    - a JSON-encoded list of strings;
+    - engine exports, where each instruction is a *dict* like
+      ``{"address": ..., "mnemonic": "PUSH", "operands": "RBP", ...}``
+      (the shape REDump emits and `AnalysisGraph` consumes). Rendering
+      those dicts with ``str()`` would poison every shingle with literal
+      addresses and pseudo-mnemonics like ``{'address':``.
+    """
     if isinstance(disasm, str):
         try:
             parsed = json.loads(disasm)
             if isinstance(parsed, list):
-                lines = [str(item) for item in parsed]
+                disasm = parsed
             else:
-                lines = disasm.splitlines()
+                disasm = disasm.splitlines()
         except json.JSONDecodeError:
-            lines = disasm.splitlines()
-    else:
-        lines = [str(line) for line in disasm] if disasm else []
+            disasm = disasm.splitlines()
     out: list[str] = []
-    for raw in lines:
+    for item in disasm or []:
+        if isinstance(item, dict):
+            mnemonic = str(item.get("mnemonic") or item.get("op") or "").lower()
+            operands_raw = item.get("operands")
+            if operands_raw is None:
+                operands_raw = item.get("operand") or ""
+            if isinstance(operands_raw, (list, tuple)):
+                operands_raw = " ".join(str(x) for x in operands_raw)
+            operands_raw = str(operands_raw)
+            if not mnemonic and item.get("text"):
+                # Text-only instruction dicts: "PUSH RBP" -> mnemonic + operands.
+                bits = str(item["text"]).split(None, 1)
+                if not bits:
+                    continue
+                mnemonic = bits[0].lower()
+                operands_raw = bits[1] if len(bits) > 1 else ""
+            if not mnemonic:
+                continue
+            out.append(
+                f"{mnemonic} {_genericize_operands(operands_raw)}".strip()
+            )
+            continue
+        raw = str(item)
         # Strip leading address prefixes just in case.
         line = re.sub(r"^\s*[0-9a-fA-F]+[:\s]+", "", raw)
         parts = line.split(None, 1)

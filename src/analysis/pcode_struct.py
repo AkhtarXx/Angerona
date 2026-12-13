@@ -59,21 +59,37 @@ class StructCandidate:
                 "fields": {k: v.as_dict() for k, v in self.fields.items()}}
 
 
-def _infer_width(token: str) -> Optional[int]:
+def _infer_width(
+    token: str,
+    *,
+    pointer_size: int = 8,
+    long_width: int = 8,
+) -> Optional[int]:
     """Heuristic width from a cast/size keyword in the surrounding text."""
+    if re.search(r"\b(?:unsigned\s+)?long\s+long\b", token):
+        return 8
+    undefined = re.search(r"\bundefined(\d+)\b", token)
+    if undefined:
+        return int(undefined.group(1)) // 8
     m = re.search(r"\b(u?int(\d+)|char|short|long|float|double|ptr)\b", token)
     if not m:
         return None
     if m.group(2):
         return int(m.group(2)) // 8
     name = m.group(1)
-    return {"char": 1, "short": 2, "long": 8, "float": 4, "double": 8,
-            "ptr": 8, "uint": 4, "int": 4}.get(name)
+    return {"char": 1, "short": 2, "long": long_width, "float": 4, "double": 8,
+            "ptr": pointer_size, "uint": 4, "int": 4}.get(name)
 
 
-def recover_structs_from_decompiled(code_dir: str | Path) -> list[StructCandidate]:
+def recover_structs_from_decompiled(
+    code_dir: str | Path,
+    *,
+    pointer_size: int = 8,
+    binary_format: str = "elf",
+) -> list[StructCandidate]:
     """Mine decompiled C (and any .pcode files) for struct-like field accesses."""
     d = Path(code_dir)
+    long_width = 4 if binary_format == "pe" else pointer_size
     files: list[Path] = []
     if (d / "decompiled").is_dir():
         files = list((d / "decompiled").glob("*.c"))
@@ -97,7 +113,7 @@ def recover_structs_from_decompiled(code_dir: str | Path) -> list[StructCandidat
                 fl.reads += 1
             # width from this field access's local context, not the whole file
             ctx = text[max(0, m.start() - 24):m.end() + 24]
-            w = _infer_width(ctx)
+            w = _infer_width(ctx, pointer_size=pointer_size, long_width=long_width)
             if w:
                 fl.width_hint = w
         # array indexing of a base var -> PTRADD / array-of-struct signal

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -39,6 +40,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from ..agents.ai_provider import AIProvider, resolve_ai_provider
 from ..agents.cloudflare_ai import (
     CloudflareAIClient,
     DEFAULT_PRIMARY_MODEL,
@@ -181,6 +183,16 @@ class ReconstructConfig:
     verify_behavior: bool = True
     run_security_review: bool = True
     max_functions: int = 40                      # safety cap per run (0 = all)
+    functions: list[str] = field(default_factory=list)  # explicit names/addresses
+    provider: str = "cloudflare"                 # cloudflare | openai-compatible
+    api_base: str | None = None                  # local/self-hosted OpenAI-compatible base URL
+    api_key_env: str = "ANGERONA_AI_API_KEY"
+    allow_remote_ai: bool = False
+    max_cost_usd: float | None = None
+    max_wall_seconds: float | None = None
+    allow_unverified_drafts: bool = False        # write drafts without a compiler
+    allow_non_c_reconstruction: bool = False     # experimental C draft for non-C runtimes
+    allow_packed_reconstruction: bool = False    # reconstruct despite packing/protection
     creds_file: str | None = None
     output_dir: str | None = None
     preexported_analysis: str | None = None      # optional existing analysis.json
@@ -215,6 +227,7 @@ class ReconstructedFunction:
     is_main: bool = False
     trust_badge: str = "DRAFT"                   # VERIFIED | STRUCTURALLY_VERIFIED | BEHAVIORALLY_VERIFIED | PARTIAL | DRAFT
     compiled: bool = False
+    link_stubs_used: bool = False
     winning_compiler: str = ""
     winning_flags: list[str] = field(default_factory=list)
     structural_score: float = 0.0
@@ -254,6 +267,7 @@ class ReconstructedFunction:
             "is_main": self.is_main,
             "trust_badge": self.trust_badge,
             "compiled": self.compiled,
+            "link_stubs_used": self.link_stubs_used,
             "winning_compiler": self.winning_compiler,
             "winning_flags": list(self.winning_flags),
             "structural_score": round(self.structural_score, 4),
@@ -480,10 +494,65 @@ def _is_boilerplate_func(
 
 
 def detect_main_function_name(functions: list[dict[str, Any]]) -> str | None:
-    """Identify ``main`` even in fully stripped ELF binaries via ``entry`` / ``_start``."""
-    names = {str(f.get("name") or "") for f in functions}
-    if "main" in names:
-        return "main"
+    """Identify the user entry (``main``/``WinMain``) across ELF and PE/MSVC.
+
+    For MSVC PE the executable entry is ``___tmainCRTStartup``; the real user
+    entry is the function that CRT startup calls (``WinMain``/``wWinMain``/
+    ``main`` or an unnamed ``FUN_...``).  Returning the CRT startup as ``main``
+    was a semantic error and wasted the reconstruction budget.
+    """
+    by_name = {str(f.get("name") or ""): f for f in functions}
+    names = set(by_name)
+    for candidate in ("main", "wmain", "WinMain", "wWinMain", "_main"):
+        if candidate in names:
+            return candidate
+
+    crt_names = {
+        "___tmainCRTStartup",
+        "__tmainCRTStartup",
+        "mainCRTStartup",
+        "_mainCRTStartup",
+        "__scrt_common_main",
+        "__scrt_common_main_seh",
+    }
+
+    def _user_entry(f: dict[str, Any]) -> str | None:
+        def _collect(source: dict[str, Any]) -> list[str]:
+            found: list[str] = []
+            for callee in source.get("callees") or []:
+                c = str(callee)
+                if (
+                    c in names
+                    and c not in crt_names
+                    and c not in _SKIP_EXACT
+                    and not c.startswith(_SKIP_PREFIXES)
+                    and not c.startswith("__")
+                ):
+                    found.append(c)
+            return found
+
+        for callee in f.get("callees") or []:
+            c = str(callee)
+            if c in crt_names:
+                crt = by_name.get(c)
+                if crt:
+                    candidates = _collect(crt)
+                    # Prefer the explicit user entry or a Ghidra ``FUN_`` body.
+                    for candidate in candidates:
+                        if candidate in {"main", "wmain", "WinMain", "wWinMain"} or candidate.startswith("FUN_"):
+                            return candidate
+                    if candidates:
+                        return candidates[0]
+                continue
+            if (
+                c in names
+                and c not in _SKIP_EXACT
+                and not c.startswith(_SKIP_PREFIXES)
+                and not c.startswith("__")
+            ):
+                return c
+        return None
+
     for f in functions:
         fname = str(f.get("name") or "")
         if fname in {"entry", "_start", "start", "entry0"}:
@@ -491,11 +560,9 @@ def detect_main_function_name(functions: list[dict[str, Any]]) -> str | None:
             m = _LIBC_START_MAIN_RE.search(decomp)
             if m and m.group(1) in names:
                 return m.group(1)
-            # Fallback: first non-boilerplate callee of entry/_start
-            for callee in f.get("callees") or []:
-                c = str(callee)
-                if c in names and c not in _SKIP_EXACT and not c.startswith(_SKIP_PREFIXES):
-                    return c
+            user = _user_entry(f)
+            if user:
+                return user
     return None
 
 
@@ -545,6 +612,48 @@ def order_functions_bottom_up(
     return [by_name[n] for n in ordered]
 
 
+_SECURITY_RELEVANCE_RE = re.compile(
+    r"(?i)(createprocess|winexec|shellexecute|loadlibrary|getprocaddress|"
+    r"virtualalloc|virtualprotect|writeprocessmemory|createremotethread|"
+    r"regsetvalue|regcreatekey|openscmanager|createservice|startservice|"
+    r"driver|\.sys|https?://|socket|connect|recv|send|encrypt|decrypt|"
+    r"crypt|password|token|auth|license|update|install|extract|unpack|"
+    r"inflate|decompress|zlib|memcpy|sprintf|strcpy)"
+)
+
+
+def _function_relevance(f: dict[str, Any]) -> int:
+    """Rank functions for security-relevant reconstruction.
+
+    Bottom-up ordering is correct for compilation, but truncating to the first
+    N leaves selects 3-byte thunks and CRT helpers.  This score keeps the
+    dependency order while preferring the functions an analyst actually needs.
+    """
+    score = 0
+    name = str(f.get("name") or "")
+    decomp = str(f.get("decompiled") or f.get("decompilation") or "")
+    callees = [str(c) for c in (f.get("callees") or [])]
+    strings = [str(s) for s in (f.get("strings") or [])]
+    try:
+        size = int(f.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if name in {"main", "wmain", "WinMain", "wWinMain"} or name.startswith("FUN_"):
+        score += 2
+    if size >= 400:
+        score += 4
+    elif size >= 160:
+        score += 2
+    elif size >= 48:
+        score += 1
+    for token in [*callees, *strings]:
+        if _SECURITY_RELEVANCE_RE.search(token):
+            score += 2
+    if _SECURITY_RELEVANCE_RE.search(decomp[:20000]):
+        score += 2
+    return score
+
+
 def compute_trust_badge(
     *,
     compiled: bool,
@@ -552,9 +661,14 @@ def compute_trust_badge(
     structural_score: float,
     behavioral_equivalent: bool,
     behavioral_status: str,
+    vuln_erasure_detected: bool = False,
 ) -> str:
     """Assign an honest, evidence-backed verification badge for bug hunters."""
     if not compiled:
+        return "DRAFT"
+    if vuln_erasure_detected:
+        # A candidate that silently removed a vulnerability must never outrank
+        # a preserved-but-unverified candidate, regardless of behavior score.
         return "DRAFT"
     if behavioral_equivalent and structural_verified:
         return "VERIFIED"
@@ -582,10 +696,15 @@ def _extract_prototype(code: str, func_name: str, fallback: str = "") -> str:
 
 
 def _strip_leading_includes_and_dupes(code: str) -> str:
-    """Clean standalone #include lines out of a function body snippet when merging into project."""
+    """Remove every preprocessor directive from model-authored code.
+
+    Stripping only literal ``#include`` lines allowed a model to smuggle
+    ``#define F "/etc/..."`` + ``#include F`` into a compile unit.  Compiler
+    diagnostics could then echo host file contents back into the repair prompt.
+    """
     lines = []
     for line in (code or "").splitlines():
-        if re.match(r"^\s*#\s*include\s+[<\"].*[>\"]", line):
+        if re.match(r"^\s*#", line):
             continue
         lines.append(line)
     return "\n".join(lines).strip()
@@ -613,6 +732,7 @@ class ProjectHeaderState:
         self.extra_system_includes: list[str] = []
         self.globals_extern_block: str = ""
         self.recovered_global_names: set[str] = set()
+        self.pe_global_externs: set[str] = set()
 
     def set_system_headers(self, prelude_lines: list[str], include_lines: list[str]) -> None:
         self.prelude_lines = list(prelude_lines)
@@ -626,6 +746,9 @@ class ProjectHeaderState:
             if g.ghidra_alias:
                 names.add(g.ghidra_alias)
         self.recovered_global_names = names
+
+    def add_global_externs(self, names: set[str]) -> None:
+        self.pe_global_externs.update(n for n in names if n)
 
     def _strip_conflicting_externs(self, raw: str) -> str:
         if not raw or not self.recovered_global_names:
@@ -679,10 +802,29 @@ class ProjectHeaderState:
             parts.extend(self.extra_system_includes)
         parts.extend([
             "",
+            "#ifdef _WIN32",
+            "/* Ghidra/IDA scalar aliases used by decompiled MSVC code */",
+            "typedef unsigned int uint;",
+            "typedef unsigned char byte;",
+            "typedef unsigned short ushort;",
+            "typedef unsigned long ulong;",
+            "typedef long long longlong;",
+            "typedef unsigned long long ulonglong;",
+            "typedef uint8_t undefined1;",
+            "typedef uint16_t undefined2;",
+            "typedef uint32_t undefined4;",
+            "typedef uint64_t undefined8;",
+            "#endif",
+            "",
             "/* Shared recovered types and data structures */",
         ])
         if self.globals_extern_block:
             parts.append(self.globals_extern_block)
+            parts.append("")
+        if self.pe_global_externs:
+            parts.append("/* PE globals referenced by reconstructed code (definitions pending) */")
+            for name in sorted(self.pe_global_externs):
+                parts.append(f"extern uintptr_t {name};")
             parts.append("")
         for tb in self.type_blocks:
             parts.append(tb)
@@ -728,7 +870,9 @@ CRITICAL RULES:
    - Reuse the EXACT clean callee names & prototypes already verified in `reconstructed_types.h`.
    - Reuse the EXACT shared binary `extern` global variables already declared in `reconstructed_types.h` (authoritatively defined in `src/globals.c`) — NEVER redefine them in your function body or emit conflicting `extern` re-declarations in `types_and_structs`!
    - Do NOT mark the target function `static` so our compiler & verifier can link and test it directly.
-   - If the function is `main`, name it `main` with signature `int main(int argc, char **argv)`.
+   - If the function is a C `main`, name it `main` with signature `int main(int argc, char **argv)`.
+     On PE/MSVC, if this is the user entry reached from CRT startup, preserve the real
+     `WinMain`/`wWinMain` (or decompiled) signature instead of forcing `int main(...)`.
    - In `cli_test_cases`, provide ONLY safe, non-crashing normal/invalid/edge CLI arguments
      (NEVER include oversized buffer-overflow payloads that trigger SIGSEGV, because crash
      exits are rejected by the behavioral equivalence oracle).
@@ -806,13 +950,34 @@ def _build_function_prompt(
         "binary_fingerprint": fp_summary or {},
     }
 
+    is_pe = build_profile.binary_format == "pe"
+    if is_main and is_pe:
+        main_instruction = (
+            "This function is the PE user entry reached from CRT startup. "
+            "Preserve the real prototype/signature from the decompilation "
+            "(`WinMain`/`wWinMain` or the original `FUN_...` prototype); do NOT "
+            "rename it to `main` and do NOT force `int main(int argc, char **argv)` "
+            "unless the decompiled signature is exactly a C `main`. Include realistic "
+            "`cli_test_cases` only if the real entry is a console `main`."
+        )
+    elif is_main:
+        main_instruction = (
+            "This function IS the program entry `main`! You MUST set `clean_name` "
+            "to `main` and signature to `int main(int argc, char **argv)` (and "
+            "include realistic `cli_test_cases` covering valid, invalid, and edge "
+            "CLI arguments!)."
+        )
+    else:
+        main_instruction = (
+            "Pick a clear, descriptive snake_case C identifier for `clean_name` "
+            "(or preserve original name if it is already meaningful and not "
+            "`FUN_*`/`sub_*`). Provide 4-8 diverse `test_vectors` matching the "
+            "parameter types for behavioral verification!"
+        )
+
     sections = [
         f"Reconstruct function `{orig_name}` at `{hex(addr)}` into clean, exact C99 source code.",
-        "REQUIRED: " + (
-            "This function IS the program entry `main`! You MUST set `clean_name` to `main` and signature to `int main(int argc, char **argv)` (and include realistic `cli_test_cases` covering valid, invalid, and edge CLI arguments!)."
-            if is_main
-            else "Pick a clear, descriptive snake_case C identifier for `clean_name` (or preserve original name if it is already meaningful and not `FUN_*`/`sub_*`). Provide 4-8 diverse `test_vectors` matching the parameter types for behavioral verification!"
-        ),
+        "REQUIRED: " + main_instruction,
         "\n### Target & Binary Fingerprint\n```json\n" + json.dumps(extra_meta, indent=2) + "\n```",
         "\n### Shared `reconstructed_types.h` (already included — do NOT redefine these)\n```c\n"
         + header_state.render_header()
@@ -904,6 +1069,68 @@ def _rank_candidate(
     return rank_tuple
 
 
+_FUNCTION_DEF_RE = re.compile(
+    r"(?m)^[ \t]*(?:[A-Za-z_][\w\s\*]*?)\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{"
+)
+
+
+def _defined_function_name(code: str, fallback: str) -> str:
+    match = _FUNCTION_DEF_RE.search(code or "")
+    if match:
+        name = match.group(1)
+        if name not in {"if", "for", "while", "switch"}:
+            return name
+    return fallback
+
+
+def _valid_reconstructed_code(code: str, name: str) -> bool:
+    """Reject JSON blobs, empty bodies, and code that does not define ``name``."""
+    text = (code or "").strip()
+    if not text:
+        return False
+    if text[0] in "[{":
+        return False
+    if '"test_vectors"' in text or '"clean_name"' in text or '"prototype"' in text:
+        return False
+    if name and not re.search(rf"\b{re.escape(name)}\s*\(", text):
+        return False
+    if re.search(r"(?m)^\s*#", text):
+        return False
+    return "{" in text and "}" in text
+
+
+_UNDEFINED_REF_RE = re.compile(r"undefined reference to [`'\"]([^`'\"]+)[`'\"]")
+
+
+def _synthesize_link_stubs(stderr: str, stage_dir: Path) -> Path | None:
+    """Create weak stubs for unresolved link symbols so a DRAFT can link.
+
+    This is explicitly a link scaffold, not a semantic reconstruction: callers
+    keep structural/behavioral verification false and the badge DRAFT.
+    """
+    names = {
+        re.sub(r"@\d+$", "", match.group(1).strip())
+        for match in _UNDEFINED_REF_RE.finditer(stderr or "")
+    }
+    names = {name for name in names if re.fullmatch(r"[A-Za-z_]\w*", name)}
+    if not names:
+        return None
+    lines = ['#include "reconstructed_types.h"', ""]
+    for name in sorted(names):
+        if name.startswith("DAT_") or name.startswith("_DAT_"):
+            lines.append(f"__attribute__((weak)) uintptr_t {name};")
+        elif name in {"WinMain", "wWinMain"}:
+            lines.append(
+                "int WINAPI WinMain(HINSTANCE h, HINSTANCE p, LPSTR c, int s) "
+                "{ (void)h; (void)p; (void)c; (void)s; return 0; }"
+            )
+        else:
+            lines.append(f"__attribute__((weak)) int {name}() {{ return 0; }}")
+    stub_path = stage_dir / "link_stubs.c"
+    stub_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return stub_path
+
+
 def _assemble_and_write_project(
     project_dir: Path,
     *,
@@ -924,6 +1151,41 @@ def _assemble_and_write_project(
     src_dir = project_dir / "src"
     inc_dir.mkdir(parents=True, exist_ok=True)
     src_dir.mkdir(parents=True, exist_ok=True)
+
+    clean_funcs: list[ReconstructedFunction] = []
+    rejected: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+    seen_addresses: set[int] = set()
+    for fn in reconstructed:
+        if not _valid_reconstructed_code(fn.code, fn.clean_name):
+            rejected.append({
+                "name": fn.clean_name,
+                "original": fn.original_name,
+                "address": hex(fn.original_address),
+                "reason": "code is not a C definition of the claimed symbol",
+            })
+            fn.trust_badge = "DRAFT"
+            continue
+        defined = _defined_function_name(fn.code, fn.clean_name)
+        if defined in seen_symbols or (
+            fn.original_address and fn.original_address in seen_addresses
+        ):
+            rejected.append({
+                "name": fn.clean_name,
+                "original": fn.original_name,
+                "address": hex(fn.original_address),
+                "reason": f"duplicate symbol/address ({defined})",
+            })
+            continue
+        seen_symbols.add(defined)
+        if fn.original_address:
+            seen_addresses.add(fn.original_address)
+        clean_funcs.append(fn)
+    reconstructed = clean_funcs
+    if rejected:
+        (project_dir / "REJECTED_FUNCTIONS.json").write_text(
+            json.dumps(rejected, indent=2), encoding="utf-8"
+        )
 
     header_path = inc_dir / "reconstructed_types.h"
     header_path.write_text(header_state.render_header(), encoding="utf-8")
@@ -1093,12 +1355,18 @@ def reconstruct_binary(
     binary_path: str | Path,
     cfg: ReconstructConfig | None = None,
     *,
-    ai_client: CloudflareAIClient | None = None,
+    ai_client: AIProvider | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> ReconstructionProjectResult:
     """Run the complete end-to-end closed-source -> verified C project reconstruction pipeline."""
     t_start = time.monotonic()
     rcfg = cfg or ReconstructConfig()
+    for name, value in (
+        ("max_cost_usd", rcfg.max_cost_usd),
+        ("max_wall_seconds", rcfg.max_wall_seconds),
+    ):
+        if value is not None and (not math.isfinite(float(value)) or float(value) < 0):
+            raise ValueError(f"{name} must be a finite non-negative number")
     bp = Path(binary_path).expanduser().resolve()
     if not bp.is_file():
         raise FileNotFoundError(f"Target binary not found: {bp}")
@@ -1113,7 +1381,8 @@ def reconstruct_binary(
     runs_dir.mkdir(parents=True, exist_ok=True)
     ws = RunWorkspace.create(runs_dir, str(bp))
     ws.meta["engine"] = rcfg.engine
-    ws.meta["agent"] = f"cloudflare:{rcfg.primary_model}"
+    ws.meta["agent"] = f"{rcfg.provider}:{rcfg.primary_model}"
+    ws.meta["provider"] = rcfg.provider
     ws.meta["mode"] = "reconstruct"
     ws._save_meta()
     ws.log("reconstruct", f"Starting whole-project reconstruction for {bp.name} (sha256={target_sha[:16]}...)")
@@ -1131,6 +1400,18 @@ def reconstruct_binary(
         export_analysis(engine, str(bp), ws.code_dir, decompile=True, max_functions=0)
         analysis = json.loads((ws.code_dir / "analysis.json").read_text(encoding="utf-8"))
 
+    declared_sha = str((analysis.get("metadata") or {}).get("sha256") or "").strip().lower()
+    if declared_sha and declared_sha != target_sha.lower():
+        raise ValueError(
+            "pre-exported analysis.json does not match the target binary: "
+            f"analysis sha256={declared_sha[:16]}... target sha256={target_sha[:16]}..."
+        )
+    if not declared_sha:
+        ws.log(
+            "reconstruct",
+            "WARNING: analysis.json has no metadata.sha256; target binding is unverified.",
+        )
+
     # Step 2: Toolchain forensics
     build_profile = detect_build_profile(bp, engine_metadata=analysis.get("metadata") or {})
     ws.log("reconstruct", f"Detected toolchain: {build_profile.as_dict()}")
@@ -1138,6 +1419,47 @@ def reconstruct_binary(
         f"[3/6] Detected toolchain: {build_profile.compiler_family} ({build_profile.architecture}, "
         f"{'stripped' if build_profile.is_stripped else 'symbols present'})"
     )
+    compiler_candidates = candidate_profiles(build_profile, max_candidates=4)
+    if (
+        build_profile.language not in {"c", "cpp"}
+        and not rcfg.allow_non_c_reconstruction
+    ):
+        raise ValueError(
+            f"target language is {build_profile.language!r} "
+            f"({build_profile.compiler_family}); C source reconstruction is not "
+            "applicable. Use the language-specific extraction/decompilation path, "
+            "or pass --allow-non-c-reconstruction for an explicitly experimental draft."
+        )
+    if not rcfg.allow_packed_reconstruction:
+        from .packing_detect import detect_packing_file
+
+        packing = detect_packing_file(bp)
+        if packing.strength >= 0.5 and packing.family not in {"", "go-runtime", "dotnet-aot"}:
+            raise ValueError(
+                f"target appears packed/protected "
+                f"(family={packing.family!r}, strength={packing.strength:.2f}). "
+                "Refusing to reconstruct ciphertext; unpack/decrypt first or pass "
+                "--allow-packed-reconstruction for an explicitly experimental draft."
+            )
+    if not compiler_candidates and not rcfg.allow_unverified_drafts:
+        raise RuntimeError(
+            "No compatible C/C++ compiler for "
+            f"{build_profile.binary_format}/{build_profile.architecture}. "
+            "Install the matching cross-compiler (for PE i386: i686-w64-mingw32-gcc) "
+            "or pass --allow-unverified-drafts to write a drafts/ tree without "
+            "compile/behavioral verification."
+        )
+    if compiler_candidates:
+        ws.log(
+            "reconstruct",
+            f"Compiler candidates: {[c.label for c in compiler_candidates]}",
+        )
+    else:
+        ws.log(
+            "reconstruct",
+            "No compatible compiler; writing unverified drafts only "
+            "(--allow-unverified-drafts).",
+        )
 
     # Step 3: Filter boilerplate (including stripped CRT helpers & .plt/.init/.fini), detect stripped main, and order bottom-up
     all_funcs = list(analysis.get("functions") or [])
@@ -1152,26 +1474,74 @@ def reconstruct_binary(
         if not _is_boilerplate_func(f, crt_callees=crt_callees, text_bounds=text_bounds)
     ]
     ordered_funcs = order_functions_bottom_up(app_funcs, main_name=main_orig_name)
-    if rcfg.max_functions > 0 and len(ordered_funcs) > rcfg.max_functions:
-        # Always preserve main at the end if capped
-        if main_orig_name and any(f.get("name") == main_orig_name for f in ordered_funcs):
-            non_m = [f for f in ordered_funcs if f.get("name") != main_orig_name][: rcfg.max_functions - 1]
-            m_list = [f for f in ordered_funcs if f.get("name") == main_orig_name]
-            ordered_funcs = non_m + m_list
-        else:
-            ordered_funcs = ordered_funcs[: rcfg.max_functions]
+    if rcfg.functions:
+        wanted = {item.strip().lower() for item in rcfg.functions if item.strip()}
+        wanted_addresses = {
+            item.removeprefix("0x").lstrip("0") or "0" for item in wanted
+        }
+
+        def _matches_selection(f: dict[str, Any]) -> bool:
+            name = str(f.get("name") or "").strip().lower()
+            entry = str(f.get("entry") or "").strip().lower()
+            if entry.startswith("0x"):
+                entry = entry[2:]
+            entry = entry.lstrip("0") or "0"
+            return name in wanted or entry in wanted_addresses
+
+        ordered_funcs = [f for f in ordered_funcs if _matches_selection(f)]
+        if not ordered_funcs:
+            raise ValueError(
+                "no application functions matched --functions "
+                f"({', '.join(rcfg.functions)})"
+            )
+    elif rcfg.max_functions > 0 and len(ordered_funcs) > rcfg.max_functions:
+        # Rank by security relevance before truncating; pure bottom-up order
+        # selected 3-byte thunks and CRT helpers instead of WinMain/unpacker.
+        ranked = sorted(
+            app_funcs,
+            key=lambda f: (
+                -_function_relevance(f),
+                int(f.get("size") or 0),
+                str(f.get("name") or ""),
+            ),
+        )
+        chosen_names = {str(f.get("name") or "") for f in ranked[: rcfg.max_functions]}
+        if main_orig_name:
+            chosen_names.add(main_orig_name)
+        ordered_funcs = [
+            f for f in ordered_funcs if str(f.get("name") or "") in chosen_names
+        ]
+        if len(ordered_funcs) > rcfg.max_functions:
+            # Keep main and the highest-relevance entries, preserving order.
+            keep = {str(f.get("name") or "") for f in ordered_funcs[: rcfg.max_functions]}
+            if main_orig_name:
+                keep.add(main_orig_name)
+                if len(keep) > rcfg.max_functions:
+                    keep.discard(str(ordered_funcs[0].get("name") or ""))
+            ordered_funcs = [
+                f for f in ordered_funcs if str(f.get("name") or "") in keep
+            ]
 
     all_app_names = {str(f.get("name") or "") for f in ordered_funcs}
     _emit(f"[4/6] Selected {len(ordered_funcs)} application functions in bottom-up call-graph order (main={main_orig_name or 'none'})")
 
-    # Initialize Cloudflare Workers AI reasoning client
-    client = ai_client or CloudflareAIClient(
+    # Initialize the configured AI provider (Cloudflare default, local OpenAI-compatible optional)
+    client = ai_client or resolve_ai_provider(
+        provider=rcfg.provider,
+        model=rcfg.primary_model,
+        thinking=rcfg.thinking,
         creds_file=rcfg.creds_file,
-        primary_model=rcfg.primary_model,
-        default_thinking=rcfg.thinking,
         timeout=rcfg.request_timeout,
         sse_wall_budget=rcfg.sse_wall_budget,
+        api_base=rcfg.api_base,
+        api_key_env=rcfg.api_key_env,
+        allow_remote=rcfg.allow_remote_ai,
     )
+    if rcfg.max_cost_usd is not None and not isinstance(client, CloudflareAIClient):
+        raise ValueError(
+            "--max-cost-usd requires a provider that reports USD cost; "
+            "use --max-wall-seconds for OpenAI-compatible/local endpoints"
+        )
 
     header_state = ProjectHeaderState()
     # Pre-pass 0: Auto-infer POSIX/system headers from binary imports & recover ELF .data/.bss/.rodata globals
@@ -1192,6 +1562,16 @@ def reconstruct_binary(
         binary_format=build_profile.binary_format,
     )
     header_state.set_system_headers(prelude_lines, extra_sys_includes)
+    if build_profile.binary_format == "pe":
+        pe_globals: set[str] = set()
+        for f in ordered_funcs:
+            pe_globals.update(
+                re.findall(
+                    r"\bDAT_[0-9a-fA-F]+\b",
+                    str(f.get("decompiled") or f.get("decompilation") or ""),
+                )
+            )
+        header_state.add_global_externs(pe_globals)
     globals_res = recover_binary_globals(bp, ordered_funcs)
     header_state.set_recovered_globals(globals_res)
     if globals_res.globals_list or extra_sys_includes:
@@ -1202,7 +1582,11 @@ def reconstruct_binary(
         )
 
     # Pre-pass 1: Interprocedural TypeFlow Graph + Stack-Driven Struct Unification (TypeForge / RecStruct / ReSym)
-    typeflow_result = recover_project_structs(ordered_funcs)
+    typeflow_result = recover_project_structs(
+        ordered_funcs,
+        pointer_size=int((analysis.get("metadata") or {}).get("pointer_size") or 8),
+        binary_format=build_profile.binary_format,
+    )
     if typeflow_result.combined_header_block:
         header_state.add_types(typeflow_result.combined_header_block)
         ws.log(
@@ -1279,10 +1663,11 @@ def reconstruct_binary(
         used_clean_names.add(record.clean_name)
         header_state.add_types(types_block)
         header_state.register_function(orig_name, record.clean_name, record.prototype)
-        if record.compiled and record.winning_compiler:
+        rejected_output = "Angerona rejected non-C model output" in record.code
+        if record.compiled and record.winning_compiler and not rejected_output:
             compiler_votes.append((record.winning_compiler, record.winning_flags))
-        if record.compiled and not record.is_main:
-            stable_helper = stage_root / f"verified_{idx:03d}_{record.clean_name}.c"
+        if record.compiled and not record.is_main and not rejected_output:
+            stable_helper = stage_root / f"committed_{idx:03d}_{record.clean_name}.c"
             stable_helper.write_text('#include "reconstructed_types.h"\n\n' + record.code + "\n", encoding="utf-8")
             verified_helper_sources.append(stable_helper)
         for cc_item in record.suggested_cli_cases:
@@ -1299,7 +1684,28 @@ def reconstruct_binary(
         return hashlib.sha256(line.encode("utf-8")).hexdigest()
 
     # Step 4: Bottom-up per-function reconstruct -> compile -> StructDiff/BinDiff -> SymDec+Behavioral verify -> repair
+    def _budget_exceeded() -> str:
+        if (
+            rcfg.max_cost_usd is not None
+            and client.usage.estimated_cost_usd >= float(rcfg.max_cost_usd)
+        ):
+            return "max_cost_usd"
+        if (
+            rcfg.max_wall_seconds is not None
+            and time.monotonic() - t_start >= float(rcfg.max_wall_seconds)
+        ):
+            return "max_wall_seconds"
+        return ""
+
     for idx, fdict in enumerate(ordered_funcs, 1):
+        budget_reason = _budget_exceeded()
+        if budget_reason:
+            ws.log(
+                "reconstruct",
+                f"Budget exhausted ({budget_reason}); stopping with incomplete status",
+            )
+            _emit(f"[budget] stopped after {idx - 1} function(s): {budget_reason}")
+            break
         orig_name = str(fdict.get("name") or f"func_{idx}")
         orig_addr = _parse_addr(fdict.get("entry") or fdict.get("address"))
         orig_size = int(fdict.get("size") or 0)
@@ -1432,6 +1838,18 @@ def reconstruct_binary(
         best_stage_file: Path | None = None
         cached_sym_seeds: list[list[Any]] | None = None
 
+        class _BudgetExceeded(RuntimeError):
+            pass
+
+        def _chat(
+            messages: list[dict[str, Any]],
+            **kwargs: Any,
+        ) -> Any:
+            reason = _budget_exceeded()
+            if reason:
+                raise _BudgetExceeded(reason)
+            return client.chat(messages, **kwargs)
+
         def _evaluate_candidate(
             *,
             round_tag: str,
@@ -1448,6 +1866,19 @@ def reconstruct_binary(
             nonlocal cached_sym_seeds
             fn_stage = stage_root / f"fn_{idx:03d}_{round_tag}"
             fn_stage.mkdir(parents=True, exist_ok=True)
+            if types_block.strip().startswith(("{", "[")):
+                ws.log("reconstruct", f"{orig_name}: rejected non-C types block")
+                types_block = ""
+            code_rejected = not _valid_reconstructed_code(code_body, raw_clean)
+            if code_rejected:
+                ws.log(
+                    "reconstruct",
+                    f"{orig_name}: rejected non-C model output before writing src/",
+                )
+                code_body = (
+                    f"/* Angerona rejected non-C model output for {raw_clean}; "
+                    "see raw journal for the provider response. */"
+                )
             (fn_stage / "reconstructed_types.h").write_text(
                 header_state.render_header(extra_types=types_block), encoding="utf-8"
             )
@@ -1480,13 +1911,13 @@ def reconstruct_binary(
                 _score_build,
                 include_dirs=[fn_stage],
                 tolerant_link=True,
-                auto_main=not is_main,
+                auto_main=not is_main or build_profile.binary_format == "pe",
                 max_candidates=4,
             )
 
-            compile_ok = bool(win_compile and win_compile.ok and win_compile.output_binary)
-            compile_err = ""
-            if not compile_ok:
+            compile_ok = bool(win_compile and win_compile.ok and win_compile.output_binary) and not code_rejected
+            compile_err = "rejected non-C model output" if code_rejected else ""
+            if not compile_ok and not code_rejected:
                 cands = candidate_profiles(build_profile, max_candidates=1)
                 if cands:
                     err_out = compile_with_candidate(
@@ -1495,9 +1926,27 @@ def reconstruct_binary(
                         cands[0],
                         include_dirs=[fn_stage],
                         tolerant_link=True,
-                        auto_main=not is_main,
+                        auto_main=not is_main or build_profile.binary_format == "pe",
                     )
                     compile_err = err_out.stderr
+                    if "undefined reference" in compile_err:
+                        stub = _synthesize_link_stubs(compile_err, fn_stage)
+                        if stub is not None:
+                            retry = compile_with_candidate(
+                                [*compile_units, stub],
+                                fn_stage / "stub_link.out",
+                                cands[0],
+                                include_dirs=[fn_stage],
+                                tolerant_link=True,
+                                auto_main=not is_main or build_profile.binary_format == "pe",
+                            )
+                            if retry.ok and retry.output_binary:
+                                win_compile = retry
+                                compile_ok = True
+                                compile_err += (
+                                    "\n[link stubs synthesized; semantic verification "
+                                    "remains DRAFT]"
+                                )
                     # SLaDe / Psyche-C type-stub closure: suggest missing typedef/struct stubs on type errors
                     psyche_stubs = psyche_c_type_closure(compile_err, header_state.render_header(extra_types=types_block))
                     if psyche_stubs:
@@ -1620,6 +2069,7 @@ def reconstruct_binary(
                 structural_score=struct_score,
                 behavioral_equivalent=behav_eq,
                 behavioral_status=behav_status,
+                vuln_erasure_detected=bool(vuln_erasure.erased),
             )
 
             rank_tuple, d_scalar = compute_d_score(
@@ -1647,6 +2097,7 @@ def reconstruct_binary(
                 is_main=is_main,
                 trust_badge=badge,
                 compiled=compile_ok,
+                link_stubs_used="link stubs synthesized" in compile_err,
                 winning_compiler=win_compile.candidate.compiler if (win_compile and compile_ok) else "",
                 winning_flags=list(win_compile.candidate.flags) if (win_compile and compile_ok) else [],
                 structural_score=struct_score,
@@ -1685,13 +2136,15 @@ def reconstruct_binary(
             thinking_for_round = routed_thinking if round_no == 1 else rcfg.thinking
             resp = None
             try:
-                resp = client.chat(
+                resp = _chat(
                     conversation,
                     model=model_for_round,
                     thinking=thinking_for_round,
                     temperature=0.1,
                     max_tokens=16384,
                 )
+            except _BudgetExceeded:
+                raise
             except Exception as exc:
                 # One function's provider failure must not abort the whole project run.
                 ws.log("reconstruct", f"{orig_name} round={round_no}: AI request failed: {exc}")
@@ -1793,7 +2246,7 @@ def reconstruct_binary(
                 + "### Raw Decompilation\n" + wrap_untrusted_binary_context("decompiled_ddpf", prepared_decomp)
             )
             try:
-                fb_resp = client.chat(
+                fb_resp = _chat(
                     [
                         {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
                         {"role": "user", "content": ddpf_prompt},
@@ -1831,6 +2284,8 @@ def reconstruct_binary(
                         best_types = fb_types
                         best_stage_file = fb_src
                         ws.log("reconstruct", f"DDPF fallback rescued {orig_name}->{best_record.clean_name}: compiled={best_record.compiled}")
+            except _BudgetExceeded:
+                raise
             except Exception as exc:
                 ws.log("reconstruct", f"DDPF fallback skipped for {orig_name}: {exc}")
 
@@ -1847,7 +2302,7 @@ def reconstruct_binary(
                 "Return the JSON object with the exact same schema."
             )
             try:
-                sk_resp = client.chat(
+                sk_resp = _chat(
                     [
                         {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
                         {"role": "user", "content": skin_prompt},
@@ -1887,6 +2342,8 @@ def reconstruct_binary(
                             ws.log("reconstruct", f"SK2Decompile skin pass improved R2I on {best_record.clean_name}: {sk_rec.r2i_score:.2f}")
                     else:
                         ws.log("reconstruct", f"MSSC rejected Phase-2 skin on {best_record.clean_name}: {mssc.diffs}")
+            except _BudgetExceeded:
+                raise
             except Exception as exc:
                 ws.log("reconstruct", f"Phase-2 skin skipped for {best_record.clean_name}: {exc}")
 
@@ -1900,7 +2357,9 @@ def reconstruct_binary(
 
     # Step 5: Assemble the complete clean reconstructed project (BinStruct module clustering)
     _emit("[5/6] Assembling clean reconstructed project & running whole-binary verification...")
-    project_dir = ws.root / "reconstructed_project"
+    project_dir = ws.root / (
+        "reconstructed_project" if compiler_candidates else "drafts"
+    )
     project_dir.mkdir(parents=True, exist_ok=True)
 
     win_cc = compiler_votes[0][0] if compiler_votes else ("clang" if build_profile.compiler_family == "clang" else "gcc")
@@ -1932,7 +2391,14 @@ def reconstruct_binary(
         label=f"{win_cc} whole-project",
         compiler_family=build_profile.compiler_family,
     )
-    if has_main_fn:
+    if not compiler_candidates:
+        whole_outcome = CompileOutcome(
+            ok=False,
+            candidate=whole_cand,
+            stderr="No compatible C compiler was available; drafts were written only",
+        )
+        whole_build_status = "not_run_no_compiler"
+    elif has_main_fn:
         whole_outcome = compile_with_candidate(
             written_sources,
             rebuilt_bin,
@@ -2000,7 +2466,7 @@ def reconstruct_binary(
                     "`clean_name` (`main`), `prototype`, `types_and_structs`, `code`, `summary`, `security_notes`, `test_vectors`, `cli_test_cases`."
                 )
                 try:
-                    rep_resp = client.chat(
+                    rep_resp = _chat(
                         [
                             {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
                             {"role": "user", "content": cli_repair_prompt},
@@ -2054,6 +2520,8 @@ def reconstruct_binary(
                                     whole_outcome = re_out
                                     whole_structdiff = repaired_structdiff
                                     ws.log("reconstruct", "CLI repair matched every case in the repair suite")
+                except _BudgetExceeded:
+                    raise
                 except Exception as exc:
                     ws.log("reconstruct", f"Whole-program CLI repair skipped due to error: {exc}")
 
@@ -2070,13 +2538,20 @@ def reconstruct_binary(
                         structural_score=fn.structural_score,
                         behavioral_equivalent=cli_res.equivalent,
                         behavioral_status=cli_res.status,
+                        vuln_erasure_detected=bool(fn.vuln_erasure_warnings),
                     )
 
     # Generate reversible IDA/Ghidra write-back plan
     wb_muts: list[WritebackMutation] = []
     seen_wb_keys: set[tuple[str, int]] = set()
     for fn in reconstructed:
-        if fn.original_address > 0 and fn.clean_name and fn.clean_name != fn.original_name:
+        if (
+            fn.original_address > 0
+            and fn.clean_name
+            and fn.clean_name != fn.original_name
+            and fn.trust_badge
+            in {"VERIFIED", "BEHAVIORALLY_VERIFIED", "STRUCTURALLY_VERIFIED"}
+        ):
             key = ("rename", fn.original_address)
             if key not in seen_wb_keys:
                 seen_wb_keys.add(key)
@@ -2149,6 +2624,7 @@ def reconstruct_binary(
         "total_functions": total,
         "resumed_functions": resumed_count,
         "compiled_count": compiled_n,
+        "link_stubs_used_count": sum(1 for f in reconstructed if f.link_stubs_used),
         "compile_rate": round(compiled_n / total, 4) if total else 0.0,
         "structural_verified_count": struct_v_n,
         "average_structural_score": round(avg_struct, 4),
@@ -2210,7 +2686,7 @@ def reconstruct_binary(
             + wrap_untrusted_binary_context("reconstructed_project", code_bundle, max_chars=60000)
         )
         try:
-            rev_resp = client.chat(
+            rev_resp = _chat(
                 [
                     {"role": "system", "content": _SECURITY_REVIEW_SYSTEM_PROMPT},
                     {"role": "user", "content": review_prompt},
@@ -2221,8 +2697,23 @@ def reconstruct_binary(
                 max_tokens=12288,
             )
             if rev_resp.content.strip():
-                audit_md = rev_resp.content.strip() + "\n"
-                result.ai_usage = client.usage.as_dict()
+                review_text = rev_resp.content.strip()
+                grounded = any(
+                    (fn.clean_name and fn.clean_name in review_text)
+                    or (fn.original_address and hex(fn.original_address) in review_text)
+                    for fn in reconstructed
+                )
+                if grounded:
+                    audit_md = review_text + "\n"
+                    result.ai_usage = client.usage.as_dict()
+                else:
+                    ws.log(
+                        "reconstruct",
+                        "Independent reviewer output had no grounded function/address "
+                        "citation; keeping deterministic security guide",
+                    )
+        except _BudgetExceeded:
+            raise
         except Exception as exc:
             ws.log("reconstruct", f"Independent reviewer fallback to deterministic guide: {exc}")
 
@@ -2252,9 +2743,13 @@ def reconstruct_binary(
     (ws.docs_dir / "RECONSTRUCTION_README.md").write_text(_render_project_readme(result), encoding="utf-8")
     ws.update_findings(audit_md, max(1, rcfg.max_rounds))
     (ws.raw_dir / "reconstruction_report.json").write_text(json.dumps(result.as_dict(), indent=2), encoding="utf-8")
+    ai_grounded = any(
+        bool(f.model_used) and f.model_used != "raw-decompilation"
+        for f in reconstructed
+    )
     converged_ok = whole_outcome.ok and (
         not rcfg.verify_behavior or bool(whole_cli_behav.get("equivalent"))
-    )
+    ) and ai_grounded
     ws.finish(
         converged=converged_ok,
         rounds=max(1, rcfg.max_rounds),

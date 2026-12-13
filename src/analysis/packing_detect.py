@@ -66,15 +66,14 @@ class PackingReport:
 def _entropy(data: bytes) -> float:
     if not data:
         return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
+    from collections import Counter
+
+    counts = Counter(data)
     total = len(data)
     ent = 0.0
-    for c in counts:
-        if c:
-            p = c / total
-            ent -= p * math.log2(p)
+    for c in counts.values():
+        p = c / total
+        ent -= p * math.log2(p)
     return ent
 
 
@@ -99,6 +98,7 @@ def _pe_sections(data: bytes) -> list[dict]:
     if coff + 20 > len(data):
         return []
     n_sect = int.from_bytes(data[coff + 2:coff + 4], "little")
+    n_sect = min(n_sect, 128)
     opt_size = int.from_bytes(data[coff + 16:coff + 18], "little")
     sect_off = coff + 20 + opt_size
     sections = []
@@ -111,10 +111,89 @@ def _pe_sections(data: bytes) -> list[dict]:
         vaddr = int.from_bytes(data[o + 12:o + 16], "little")
         raw_size = int.from_bytes(data[o + 16:o + 20], "little")
         raw_ptr = int.from_bytes(data[o + 20:o + 24], "little")
-        chunk = data[raw_ptr:raw_ptr + min(raw_size, 256 * 1024)]
+        characteristics = int.from_bytes(data[o + 36:o + 40], "little")
+        chunk = data[raw_ptr:raw_ptr + min(raw_size, 64 * 1024)]
         sections.append({"name": name, "vsize": vsize, "vaddr": vaddr,
                           "raw_size": raw_size, "raw_ptr": raw_ptr,
+                          "flags": 0x4 if characteristics & 0x20000000 else 0,
                           "entropy": _entropy(chunk)})
+    return sections
+
+
+def _elf_sections(data: bytes) -> list[dict]:
+    """Parse ELF32/ELF64 section headers for entropy/flags analysis."""
+    if len(data) < 0x40 or data[:4] != b"\x7fELF":
+        return []
+    is_64 = data[4] == 2
+    little = data[5] != 2
+    endian = "little" if little else "big"
+    try:
+        if is_64:
+            shoff = int.from_bytes(data[0x28:0x30], endian)
+            shentsize = int.from_bytes(data[0x3A:0x3C], endian)
+            shnum = int.from_bytes(data[0x3C:0x3E], endian)
+            if shnum > 128:
+                shnum = 128
+            shstrndx = int.from_bytes(data[0x3E:0x40], endian)
+        else:
+            shoff = int.from_bytes(data[0x20:0x24], endian)
+            shentsize = int.from_bytes(data[0x2E:0x30], endian)
+            shnum = int.from_bytes(data[0x30:0x32], endian)
+            if shnum > 128:
+                shnum = 128
+            shstrndx = int.from_bytes(data[0x32:0x34], endian)
+    except (IndexError, ValueError):
+        return []
+    if not shoff or not shentsize or shnum <= 0 or shoff + shnum * shentsize > len(data):
+        return []
+
+    def _section(index: int) -> dict:
+        off = shoff + index * shentsize
+        if is_64:
+            name_off = int.from_bytes(data[off:off + 4], endian)
+            flags = int.from_bytes(data[off + 8:off + 16], endian)
+            addr = int.from_bytes(data[off + 16:off + 24], endian)
+            raw_ptr = int.from_bytes(data[off + 24:off + 32], endian)
+            size = int.from_bytes(data[off + 32:off + 40], endian)
+        else:
+            name_off = int.from_bytes(data[off:off + 4], endian)
+            flags = int.from_bytes(data[off + 8:off + 12], endian)
+            addr = int.from_bytes(data[off + 12:off + 16], endian)
+            raw_ptr = int.from_bytes(data[off + 16:off + 20], endian)
+            size = int.from_bytes(data[off + 20:off + 24], endian)
+        return {"name_off": name_off, "flags": flags, "vaddr": addr,
+                "raw_ptr": raw_ptr, "raw_size": size, "vsize": size}
+
+    try:
+        strtab = _section(shstrndx)
+        str_off = int(strtab["raw_ptr"])
+        str_size = int(strtab["raw_size"])
+        str_data = data[str_off:str_off + str_size]
+    except (IndexError, ValueError):
+        return []
+    sections = []
+    for i in range(shnum):
+        try:
+            s = _section(i)
+        except (IndexError, ValueError):
+            break
+        name_off = int(s["name_off"])
+        name = ""
+        if 0 <= name_off < len(str_data):
+            end = str_data.find(b"\x00", name_off)
+            name = str_data[name_off:end if end >= 0 else None].decode(
+                "ascii", errors="ignore"
+            )
+        chunk = data[int(s["raw_ptr"]):int(s["raw_ptr"]) + min(int(s["raw_size"]), 64 * 1024)]
+        sections.append({
+            "name": name,
+            "vsize": int(s["vsize"]),
+            "vaddr": int(s["vaddr"]),
+            "raw_size": int(s["raw_size"]),
+            "raw_ptr": int(s["raw_ptr"]),
+            "flags": int(s["flags"]),
+            "entropy": _entropy(chunk),
+        })
     return sections
 
 
@@ -146,8 +225,12 @@ def detect_packing(data: bytes) -> PackingReport:
 
     signals: list[PackingSignal] = []
 
-    # 1. PE sections + entropy
+    # 1. PE/ELF sections + entropy
     sections = _pe_sections(data)
+    elf_sections = False
+    if not sections and data[:4] == b"\x7fELF":
+        sections = _elf_sections(data)
+        elf_sections = True
     if sections:
         names = {s["name"] for s in sections}
         # 1a. known packer section names
@@ -158,12 +241,34 @@ def detect_packing(data: bytes) -> PackingReport:
                         name="known-packer-section",
                         value=0.95, weight=0.55,
                         note=f"{family} section marker {s['name']!r}"))
-        # 1b. per-section entropy
+        # 1b. per-section entropy. Non-executable data sections (`.rodata`,
+        # `.rdata`, resources) routinely exceed 6.8 without any packing, so a
+        # high-entropy data section alone must not claim the binary is packed.
+        text_entropy = max(
+            (
+                s["entropy"]
+                for s in sections
+                if s["name"].lower() in {".text", "text", ".code", "code", "__text"}
+            ),
+            default=0.0,
+        )
         for s in sections:
             if s["entropy"] >= 6.8 and s["raw_size"] > 512:
+                executable_section = bool(int(s.get("flags") or 0) & 0x4)
+                if executable_section or (
+                    text_entropy >= 6.5
+                    and s["name"].lower() in {".text", "text", ".code", "code", "__text"}
+                ):
+                    weight = 0.30
+                elif text_entropy >= 6.5:
+                    weight = 0.15
+                else:
+                    # High-entropy data with a low-entropy code section is
+                    # normal (embedded blobs, tables, crypto constants).
+                    weight = 0.08
                 signals.append(PackingSignal(
                     name="high-entropy-section", value=s["entropy"] / 8.0,
-                    weight=0.30, note=f"{s['name']} entropy={s['entropy']:.2f}"))
+                    weight=weight, note=f"{s['name']} entropy={s['entropy']:.2f}"))
         # 1c. virtual-vs-raw size ratio (sparse/raw→virtual expansion suggests packing)
         for s in sections:
             if s["raw_size"] > 0 and s["vsize"] > s["raw_size"] * 4 and s["vsize"] > 4096:
@@ -179,10 +284,43 @@ def detect_packing(data: bytes) -> PackingReport:
                 name="import-table-present",
                 value=0.05, weight=-0.10,
                 note="import table found; only 1-8 resolved imports typical of packing"))
+        if elf_sections:
+            standard_exec = {
+                ".text", ".init", ".fini", ".plt", ".plt.got", ".plt.sec",
+                ".init_array", ".fini_array",
+            }
+            for s in sections:
+                suspicious_name = bool(
+                    re.search(
+                        r"(encrypt|pack|vm|obfus|protect|shell|stub)",
+                        s["name"],
+                        re.IGNORECASE,
+                    )
+                )
+                if (
+                    s["name"] not in standard_exec
+                    and int(s.get("flags") or 0) & 0x4  # SHF_EXECINSTR
+                    and s["raw_size"] > 512
+                    and (suspicious_name or s["entropy"] >= 6.8)
+                ):
+                    signals.append(PackingSignal(
+                        name="nonstandard-executable-section",
+                        value=max(0.6, min(1.0, s["entropy"] / 8.0)),
+                        weight=0.55,
+                        note=f"{s['name']} executable entropy={s['entropy']:.2f}"))
 
     # 2. overlay: bytes after the last documented section end
     if sections:
         last_end = max(s["raw_ptr"] + s["raw_size"] for s in sections)
+        # The ELF section header table legitimately lives after the content
+        # sections; do not count it as an overlay anomaly.
+        if data[:4] == b"\x7fELF" and len(data) >= 0x3E:
+            shoff = int.from_bytes(data[0x28:0x30], "little" if data[5] != 2 else "big")
+            shentsize = int.from_bytes(data[0x3A:0x3C], "little" if data[5] != 2 else "big")
+            shnum = int.from_bytes(data[0x3C:0x3E], "little" if data[5] != 2 else "big")
+            shdr_end = shoff + shentsize * shnum
+            if shoff and shdr_end == len(data):
+                last_end = max(last_end, shdr_end)
         overlay = len(data) - last_end
         if overlay > 128:
             signals.append(PackingSignal(
@@ -210,20 +348,62 @@ def detect_packing(data: bytes) -> PackingReport:
                     note="TLS callback table present (protector classes use it)"))
 
     # Aggregate
-    if not signals:
-        return PackingReport(strength=0.0, sections=[s["name"] for s in sections])
-
-    weight_sum = sum(abs(s.weight) for s in signals)
-    raw = sum(abs(s.weight) * s.value for s in signals) / max(weight_sum, 0.01)
-    strength = min(1.0, max(0.0, raw))
+    if signals:
+        weight_sum = sum(abs(s.weight) for s in signals)
+        # Signed aggregation: negative-weight signals (import table, runtime
+        # image) reduce strength; positive signals increase it.
+        raw = sum(s.weight * s.value for s in signals) / max(weight_sum, 0.01)
+        strength = min(1.0, max(0.0, raw))
+    else:
+        strength = 0.0
     # family: if any signal identified a specific packer, name it; else "generic"
     family = ""
     for s in signals:
-        if s.name == "known-packer-section":
-            m = re.search(r"(upx|vmprotect|themida|winlicense|aspack|mpress|enigma|obsidium|tazer|petite|asprotect)", s.note)
+        if s.name in {"known-packer-section", "nonstandard-executable-section"}:
+            m = re.search(r"(upx|vmprotect|themida|winlicense|aspack|mpress|enigma|obsidium|tazer|petite|asprotect|encrypted)", s.note)
             if m:
                 family = m.group(1).lower()
                 break
+
+    # Runtime-image overrides: high entropy is normal for Go/.NET AOT, while a
+    # PyInstaller executable is a self-extracting Python runtime, not native C.
+    # These clamps are suppressed when strong packing evidence coexists.
+    lower = data.lower()
+    strong_packing_evidence = any(
+        s.name in {"known-packer-section", "nonstandard-executable-section"}
+        for s in signals
+    )
+    pyinstaller_markers = sum(
+        1 for marker in (b"pyinstaller", b"pyz-00", b"meipass") if marker in lower
+    )
+    if pyinstaller_markers >= 2 or (
+        pyinstaller_markers >= 1
+        and any(s.name == "overlay-anomaly" for s in signals)
+    ):
+        family = "pyinstaller"
+        strength = max(strength, 0.9)
+        signals.append(PackingSignal(
+            name="runtime-packer-pyinstaller", value=1.0, weight=0.55,
+            note="PyInstaller/Python self-extracting runtime"))
+    elif (
+        not strong_packing_evidence
+        and re.search(rb"go1\.\d+", data)
+        and (b"runtime.main" in lower or b"runtime.goexit" in lower or b"gopclntab" in lower)
+    ):
+        family = "go-runtime"
+        strength = min(strength, 0.15)
+        signals.append(PackingSignal(
+            name="runtime-image-go", value=0.0, weight=-0.30,
+            note="Go runtime image; section entropy is not a packer signal"))
+    elif not strong_packing_evidence and (
+        b"system.private.corelib" in lower and b"system.runtime" in lower
+    ):
+        family = "dotnet-aot"
+        strength = min(strength, 0.15)
+        signals.append(PackingSignal(
+            name="runtime-image-dotnet-aot", value=0.0, weight=-0.30,
+            note=".NET NativeAOT runtime image; section entropy is not a packer signal"))
+
     return PackingReport(strength=strength, family=family,
                           signals=signals, sections=[s["name"] for s in sections])
 

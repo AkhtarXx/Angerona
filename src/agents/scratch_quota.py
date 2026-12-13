@@ -15,7 +15,6 @@ import io
 import json
 import os
 import re
-import resource
 import signal
 import socket
 import stat
@@ -25,6 +24,11 @@ import tarfile
 import threading
 import time
 import uuid
+
+try:  # POSIX-only; the quota runner itself is POSIX-only.
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -40,6 +44,16 @@ except ImportError:  # executed as the sandbox runner by absolute script path
         NETWORK_GATEWAY_ENV, NETWORK_POLICY_EXIT,
         CandidateLoopbackProxy, NetworkPolicyError,
     )
+
+
+def _kill_group(pid: int) -> None:
+    if os.name == "nt":
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        return
+    os.killpg(pid, signal.SIGKILL)
 
 
 SCRATCH_QUOTA_POLICY_VERSION = 7
@@ -1725,12 +1739,13 @@ def _run_provider_isolated(args: argparse.Namespace, command: list[str]) -> int:
     inspection_denials: dict[tuple[int, str], int] = {}
     stop_monitor = threading.Event()
     def preexec() -> None:
-        file_size_limit = args.seed_bytes + args.write_bytes
-        resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
-        open_file_limit = min(
-            DEFAULT_PROCESS_OPEN_FILES, max(64, args.write_files + 32)
-        )
-        resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
+        if resource is not None:
+            file_size_limit = args.seed_bytes + args.write_bytes
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
+            open_file_limit = min(
+                DEFAULT_PROCESS_OPEN_FILES, max(64, args.write_files + 32)
+            )
+            resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
         _install_storage_seccomp()
 
     child_env = dict(os.environ)
@@ -1818,7 +1833,7 @@ def _run_provider_isolated(args: argparse.Namespace, command: list[str]) -> int:
                 quota_failure.append(f"{type(exc).__name__}: {exc}")
                 quota_hit.set()
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    _kill_group(child.pid)
                 except ProcessLookupError:
                     pass
                 return
@@ -1829,7 +1844,7 @@ def _run_provider_isolated(args: argparse.Namespace, command: list[str]) -> int:
     stop_monitor.set()
     monitor_thread.join(timeout=2)
     try:
-        os.killpg(child.pid, signal.SIGKILL)
+        _kill_group(child.pid)
     except ProcessLookupError:
         pass
     # The provider may daemonize into a new session to escape its process group.

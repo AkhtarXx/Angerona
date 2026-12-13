@@ -31,12 +31,38 @@ import tempfile
 import threading
 import time
 import uuid
-import fcntl
+
+try:  # POSIX-only; guarded so the module imports on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows
+    fcntl = None  # type: ignore[assignment]
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from typing import Callable, TypeVar, cast
+
+
+def _lock_fd(descriptor: int) -> None:
+    if fcntl is None:
+        import msvcrt
+
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        return
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+
+def _unlock_fd(descriptor: int) -> None:
+    if fcntl is None:
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        return
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 from ..observability import (
     capture_tree,
@@ -251,6 +277,8 @@ def _open_sealed_input(payload: bytes, *, label: str) -> int:
                 raise OSError("sealed recovery input write made no progress")
             view = view[written:]
         os.lseek(descriptor, 0, os.SEEK_SET)
+        if fcntl is None:
+            raise RuntimeError("sealed recovery input transport requires POSIX fcntl")
         seals = (
             getattr(fcntl, "F_SEAL_SEAL", 0x0001)
             | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
@@ -396,7 +424,8 @@ def _execution_file_identity(
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0),
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0),
         )
     except OSError:
         return {"path": str(path), "available": False}
@@ -1589,7 +1618,7 @@ class _RecoveryInstructionQuarantine:
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
-        fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+        _lock_fd(self.lock_fd)
         orphaned = self._load_journal()
         if orphaned:
             self._restore(orphaned)
@@ -1632,7 +1661,7 @@ class _RecoveryInstructionQuarantine:
                 self.entries = []
         finally:
             if self.lock_fd >= 0:
-                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                _unlock_fd(self.lock_fd)
                 os.close(self.lock_fd)
                 self.lock_fd = -1
 
@@ -2925,6 +2954,16 @@ def _rmtree_unlocking(directory: Path) -> None:
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
     """Terminate a process group, escalating after a bounded grace period."""
+    if os.name == "nt":
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=3)
@@ -3336,10 +3375,16 @@ def _stream_process_unobserved(
         _terminate_process_group(proc)
 
     rc = proc.wait()
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    if os.name == "nt":
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     export_stop.set()
     for t in threads:
         t.join(timeout=10 if t is threads[-1] and export_server is not None else 2)

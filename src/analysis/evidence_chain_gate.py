@@ -321,12 +321,16 @@ class EvidenceChainReport:
     ungrounded_count: int
     claims: list[ValidatedClaim] = field(default_factory=list)
     queryx_hits: list[QueryXMatch] = field(default_factory=list)
+    verification_basis: str = "self_consistency_only"
+    independent_binary_evidence: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "verified_count": self.verified_count,
             "corroborated_count": self.corroborated_count,
             "ungrounded_count": self.ungrounded_count,
+            "verification_basis": self.verification_basis,
+            "independent_binary_evidence": self.independent_binary_evidence,
             "claims": [c.as_dict() for c in self.claims],
             "queryx_hits": [q.as_dict() for q in self.queryx_hits],
         }

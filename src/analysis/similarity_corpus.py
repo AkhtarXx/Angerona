@@ -46,6 +46,26 @@ def _open_beneath(root: Path, relative: str):
     parts = Path(relative).parts
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise SimilarityCorpusError(f"invalid corpus relative path: {relative!r}")
+    if os.name == "nt":
+        path = root.joinpath(*parts)
+        try:
+            if path.is_symlink():
+                raise SimilarityCorpusError(
+                    f"corpus entry is a symlink: {relative}"
+                )
+            handle = path.open("rb")
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                handle.close()
+                raise SimilarityCorpusError(
+                    f"corpus entry is not a regular file: {relative}"
+                )
+            return handle
+        except SimilarityCorpusError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise SimilarityCorpusError(
+                f"cannot safely open corpus entry {relative}: {exc}"
+            ) from exc
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
     descriptors: list[int] = []

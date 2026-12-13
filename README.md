@@ -48,8 +48,12 @@ provider; the deterministic workflow makes no model calls.
 
 ## Install
 
-Python **3.11+** is required. Linux provides the sandbox/runtime environment used
-for qualification. Windows IDA extraction was tested separately.
+Python **3.11+** is required. Linux/WSL provides the sandbox/runtime/agent
+environment used for qualification. Native Windows now supports the CLI,
+configuration/readiness, workspace creation, the observability ledger, secure
+artifacts, deterministic export staging, and audit readiness; see
+[`docs/WINDOWS.md`](docs/WINDOWS.md). `full-re`, Android dynamic analysis,
+bubblewrap sandboxing, and Unicorn/GDB differentials still require Linux/WSL.
 
 ```bash
 python3 -m venv .venv
@@ -65,6 +69,29 @@ export GHIDRA_INSTALL_DIR=/absolute/path/to/ghidra
 export JAVA_HOME=/absolute/path/to/jdk-21
 angerona full-re /path/to/binary --engine ghidra --no-ai --json
 ```
+
+Reconstruction supports Cloudflare Workers AI or a local OpenAI-compatible
+endpoint (llama.cpp, vLLM, Ollama, LM Studio). See
+[`docs/AI_PROVIDERS.md`](docs/AI_PROVIDERS.md) for provider flags, data egress,
+and budgets. The real CTF benchmark and writeup gap analysis are in
+[`docs/CTF_BENCHMARK.md`](docs/CTF_BENCHMARK.md).
+
+Reconstruction is language-aware: it refuses to generate C for non-C targets
+(Go, Python/PyInstaller, C#/.NET AOT) unless `--allow-non-c-reconstruction` is
+passed, and refuses packed/protected binaries unless
+`--allow-packed-reconstruction` is passed.
+
+Binaries whose logic hides in an encrypted executable section get a dedicated
+lane: `angerona encsec-recover <binary>` detects substitution-encrypted
+sections (by name or statistical shape), quarantines them, and attempts
+automated statistical recovery — symtab-anchored, disassembly-scored, and
+gated by seven verification checks before any "decrypted" claim is made. See
+[`docs/ENCRYPTED_SECTIONS.md`](docs/ENCRYPTED_SECTIONS.md).
+
+PyInstaller targets get the same treatment for their Python layer:
+`angerona pyinstaller-extract <binary>` parses the CArchive (cookie + TOC),
+extracts the main script and bootstrap modules as header-fixed `.pyc` files,
+quarantines bundled binaries as data, and never executes anything.
 
 IDA needs a licensed installation and compatible idalib/`idapro` tooling. Engines,
 licenses, target binaries and credentials are not bundled. The full optional

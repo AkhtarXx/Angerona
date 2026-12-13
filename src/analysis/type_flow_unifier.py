@@ -109,18 +109,36 @@ _SKIP_BASE_NAMES = frozenset({
 })
 
 
-def _normalize_c_type(raw_type: str) -> tuple[str, int]:
+def _normalize_c_type(
+    raw_type: str,
+    *,
+    pointer_size: int = 8,
+    binary_format: str = "elf",
+) -> tuple[str, int]:
     cleaned = re.sub(r"\b(const|volatile|restrict|struct|enum)\b", "", raw_type or "").strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
     if cleaned.endswith("*"):
         base = cleaned[:-1].strip().lower()
         if base == "char":
-            return ("char *", 8)
-        return ("void *", 8)
+            return ("char *", pointer_size)
+        return ("void *", pointer_size)
     key = cleaned.lower()
+    # LLP64 (Windows) keeps `long` at 32 bits even when pointers are 64-bit.
+    if key in {"long", "unsigned long", "signed long", "ulong"}:
+        width = 4 if binary_format == "pe" else pointer_size
+        if key in {"unsigned long", "ulong"}:
+            return ("uint32_t" if width == 4 else "uint64_t", width)
+        return ("int32_t" if width == 4 else "int64_t", width)
+    if key in {"long long", "unsigned long long", "longlong", "ulonglong"}:
+        return ("uint64_t" if "unsigned" in key or key.startswith("u") else "int64_t", 8)
+    if key == "size_t":
+        return ("size_t", pointer_size)
     if key in _TYPE_TO_C99:
-        return _TYPE_TO_C99[key]
-    if "64" in key or "long" in key or "qword" in key:
+        c_type, width = _TYPE_TO_C99[key]
+        if c_type.endswith("*") or c_type == "size_t":
+            return (c_type, pointer_size)
+        return (c_type, width)
+    if "64" in key or "qword" in key:
         return ("uint64_t", 8)
     if "16" in key or "short" in key or "word" in key:
         return ("uint16_t", 2)
@@ -249,7 +267,12 @@ def _extract_param_names(decomp: str) -> list[str]:
     return names
 
 
-def _render_struct_c(struct_name: str, fields: list[RecoveredField]) -> tuple[str, int]:
+def _render_struct_c(
+    struct_name: str,
+    fields: list[RecoveredField],
+    *,
+    pointer_size: int = 8,
+) -> tuple[str, int]:
     """Emit clean, padded, valid C99 ``typedef struct`` preserving exact byte offsets."""
     lines = [f"typedef struct {struct_name} {{"]
     cursor = 0
@@ -264,7 +287,7 @@ def _render_struct_c(struct_name: str, fields: list[RecoveredField]) -> tuple[st
             continue
         if f.nested_struct:
             lines.append(f"    struct {f.nested_struct} *{f.name}; /* @ +0x{f.offset:x} */")
-            cursor = f.offset + 8
+            cursor = f.offset + pointer_size
         elif f.c_type.endswith("*"):
             lines.append(f"    {f.c_type}{f.name}; /* @ +0x{f.offset:x} */")
             cursor = f.offset + f.width
@@ -275,7 +298,12 @@ def _render_struct_c(struct_name: str, fields: list[RecoveredField]) -> tuple[st
     return "\n".join(lines), cursor
 
 
-def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecoveryResult:
+def recover_project_structs(
+    functions: list[dict[str, Any]],
+    *,
+    pointer_size: int = 8,
+    binary_format: str = "elf",
+) -> TypeFlowRecoveryResult:
     """Run interprocedural Type Flow Graph + Stack-Driven Unification across all functions.
 
     Extracts pointer+offset accesses from raw Ghidra/IDA decompilation, unifies
@@ -283,6 +311,11 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
     offset stacks (`(outer_off, inner_off)`), and emits valid C99 ``typedef struct``
     declarations plus per-function LLM hints.
     """
+    def _norm(raw_type: str) -> tuple[str, int]:
+        return _normalize_c_type(
+            raw_type, pointer_size=pointer_size, binary_format=binary_format
+        )
+
     uf = _UnionFind()
     accesses_by_node: dict[tuple[str, str], list[FieldAccess]] = defaultdict(list)
     params_by_func: dict[str, list[str]] = {}
@@ -308,7 +341,7 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
 
         # Nested pointer dereferences: *(*(T**)(base + o1) + o2)
         for m in _NESTED_DEREF_RE.finditer(decomp):
-            c_type, width = _normalize_c_type(m.group(1))
+            c_type, width = _norm(m.group(1))
             base = m.group(2)
             o1 = _parse_int_offset(m.group(3))
             o2 = _parse_int_offset(m.group(4))
@@ -320,7 +353,7 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
 
         # Direct base + offset dereferences: *(T*)(base + off)
         for m in _PTR_DEREF_OFFSET_RE.finditer(decomp):
-            c_type, width = _normalize_c_type(m.group(1))
+            c_type, width = _norm(m.group(1))
             base = m.group(2)
             off = _parse_int_offset(m.group(3))
             if base in _SKIP_BASE_NAMES or off is None:
@@ -331,7 +364,7 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
 
         # Offset-0 dereferences: *(T*)base
         for m in _PTR_DEREF_ZERO_RE.finditer(decomp):
-            c_type, width = _normalize_c_type(m.group(1))
+            c_type, width = _norm(m.group(1))
             base = m.group(2)
             if base in _SKIP_BASE_NAMES:
                 continue
@@ -351,7 +384,7 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
                 if off is not None:
                     node = (fname, base)
                     uf.find(node)
-                    accesses_by_node[node].append(FieldAccess((off,), "uint64_t", 8, fname, field_hint=fld))
+                    accesses_by_node[node].append(FieldAccess((off,), "void *", pointer_size, fname, field_hint=fld))
 
         # Pass 2: Interprocedural callsite argument -> callee parameter stitching
         for m in _CALLSITE_RE.finditer(decomp):
@@ -402,7 +435,7 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
             elif len(acc.offset_stack) >= 2:
                 outer_off = acc.offset_stack[0]
                 nested_by_outer[outer_off].append(acc)
-                top_offsets[outer_off].append(FieldAccess((outer_off,), "void *", 8, acc.func_name))
+                top_offsets[outer_off].append(FieldAccess((outer_off,), "void *", pointer_size, acc.func_name))
 
         distinct_offs = set(top_offsets.keys())
         # High-precision filter: require >=2 distinct offsets OR a non-zero offset >= 4
@@ -435,7 +468,9 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
                             access_count=len(saccs),
                         )
                     )
-                sub_decl, sub_sz = _render_struct_c(nested_name, sub_fields)
+                sub_decl, sub_sz = _render_struct_c(
+                    nested_name, sub_fields, pointer_size=pointer_size
+                )
                 nested_structs.append(
                     RecoveredStruct(
                         name=nested_name,
@@ -453,14 +488,16 @@ def recover_project_structs(functions: list[dict[str, Any]]) -> TypeFlowRecovery
                 RecoveredField(
                     offset=off,
                     c_type="void *" if nested_name else best_type,
-                    width=8 if nested_name else best_w,
+                    width=pointer_size if nested_name else best_w,
                     name=fname_fld,
                     access_count=len(accs),
                     nested_struct=nested_name,
                 )
             )
 
-        c_decl, total_sz = _render_struct_c(sname, fields)
+        c_decl, total_sz = _render_struct_c(
+            sname, fields, pointer_size=pointer_size
+        )
         involved_funcs = sorted({fn for fn, _ in members})
         rec_s = RecoveredStruct(
             name=sname,

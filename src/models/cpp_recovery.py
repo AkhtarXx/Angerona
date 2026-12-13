@@ -135,6 +135,7 @@ class CppRecoveryAgent:
         re.compile(r"^_ZTV.*"),
         re.compile(r"^vtable.*"),
         re.compile(r"^vftable.*"),
+        re.compile(r"^(?:[A-Za-z_]\w*::)+vftable.*"),  # MSVC/Ghidra class vftable
         re.compile(r"^const\s+.*"),  # MSVC vftables may carry "const ..." names
         re.compile(r"^\?\?_7.*"),    # MSVC vftable pointer symbol
     )
@@ -348,6 +349,11 @@ class CppRecoveryAgent:
         m = re.match(r"\?\?_7(.+?)@@", name)
         if m:
             return m.group(1).replace("@", "::")
+
+        # Ghidra/IDA often label MSVC vftables as `ClassName::vftable`.
+        m = re.match(r"^(.+?)::vftable(?:$|_)", name)
+        if m:
+            return m.group(1)
 
         return None
 
@@ -2300,6 +2306,19 @@ class CppRecoveryAgent:
         self._infer_prefix_hierarchy(classes)
         return classes
 
+    def _harvest_vftable_text_classes(self) -> set[str]:
+        pattern = re.compile(
+            r"\b([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)::vftable\b"
+        )
+        found: set[str] = set()
+        for node in self.graph.nodes:
+            if node.kind != "function":
+                continue
+            text = str((node.properties or {}).get("decompiled") or "")
+            if "::vftable" in text:
+                found.update(pattern.findall(text))
+        return found
+
     def build_hierarchy(self) -> dict[str, ClassHierarchy]:
         """Build and return the class hierarchy.
 
@@ -2309,6 +2328,26 @@ class CppRecoveryAgent:
         final ``parents`` and ``children`` lists.
         """
         classes = self.recover_classes()
+
+        # MFC/MSVC binaries often preserve `Class::vftable` in decompiled text
+        # even when the symbol table is capped or namespaces are dropped.  Keep
+        # these as low-confidence class inventory entries; they do not claim
+        # method/RTTI proof.
+        for class_name in self._harvest_vftable_text_classes():
+            if class_name not in classes:
+                classes[class_name] = ClassHierarchy(
+                    class_name=class_name,
+                    vtables=[],
+                    constructors=[],
+                    destructors=[],
+                    parents=[],
+                    children=[],
+                    rtti_type_info=None,
+                    compiler="msvc",
+                    confidence=0.2,
+                    role="user_candidate",
+                    role_reason="decompiled_vftable_text_only",
+                )
 
         # Use any RTTI info that explicitly encodes bases (rare in the graph IR
         # but possible via typeinfo descriptors or strings).

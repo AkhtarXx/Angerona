@@ -65,6 +65,11 @@ _SYMBOL_HEADER_RULES: tuple[tuple[frozenset[str], tuple[str, ...], bool], ...] =
         False,
     ),
     (
+        frozenset({"mprotect", "mmap", "munmap", "madvise", "msync", "mlock"}),
+        ("<sys/mman.h>",),
+        False,
+    ),
+    (
         frozenset({
             "sigaction", "sigprocmask", "sigemptyset", "sigfillset",
             "sigdelset", "sigaddset", "sigismember", "sigtimedwait",
@@ -130,6 +135,11 @@ def infer_required_headers(
     Returns ``(prelude_lines, include_lines)``. ``prelude_lines`` (such as
     ``#define _GNU_SOURCE``) MUST be emitted before the very first ``#include``.
     """
+    if binary_format == "pe":
+        # MinGW's windows.h supplies DWORD/LPSTR/HLOCAL/HANDLE and the Win32
+        # prototypes used by decompiled MSVC code.  Without it, every PE
+        # reconstruction fails on unknown Windows types.
+        return [], ["#include <windows.h>"]
     if binary_format not in {"elf", "macho", "unknown", ""}:
         return [], []
 

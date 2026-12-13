@@ -305,6 +305,12 @@ class CheckpointDB:
             {"row_key": content_descriptor(row_key), "value": content_descriptor(serialized)},
         )
 
+    def delete_state(self, row_key: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM state_kv WHERE row_key = ?", (row_key,))
+            conn.commit()
+        self._observe("state_deleted", {"row_key": content_descriptor(row_key)})
+
     def get_state(self, row_key: str) -> Any | None:
         with self._conn() as conn:
             row = conn.execute("SELECT value FROM state_kv WHERE row_key = ?", (row_key,)).fetchone()
@@ -326,7 +332,11 @@ class CheckpointDB:
             for m in mutations:
                 if m.table == "state_kv":
                     rk = m.row_key if not m.row_key.startswith("kv:") else m.row_key[3:]
-                    self.set_state(rk, m.old())
+                    old = m.old()
+                    if old is None:
+                        self.delete_state(rk)
+                    else:
+                        self.set_state(rk, old)
         return mutations
 
     def revert_to(self, checkpoint_id: int, *, apply: bool = False) -> list[tuple[int, list[Mutation]]]:

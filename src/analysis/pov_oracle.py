@@ -36,6 +36,7 @@ class PoVResult:
     engine: str = ""            # "angr" | "aflpp" | "none"
     detail: str = ""
     crash_log: str = ""
+    reached: bool = False
 
 
 def _have(prog: str) -> bool:
@@ -221,12 +222,14 @@ def confirm_with_angr(binary: str | Path, sink: str, bug_class: str,
     if payload.get("status") == "synthetic_region":
         return PoVResult(False, bug_class, "angr", payload.get("reason", "sink in synthetic region"), "")
     if payload.get("status") == "reached":
-        detail = f"angr reached sink {sink_addr:#x} with symbolic stdin in {payload.get('steps')} steps"
+        detail = (
+            f"angr reached sink {sink_addr:#x} with symbolic stdin in "
+            f"{payload.get('steps')} steps; reachability only, no crashing input"
+        )
         crash_log = payload.get("crash_input_preview") or payload.get("crash_input_hex", "")[:64]
-        # "reached" is a reachability proof, not a sanitizer crash.  We report
-        # confirmed=True because the sink IS provably attacker-reachable; bug_class
-        # semantics (OOB write vs infoleak) still need the static gates.
-        return PoVResult(True, bug_class, "angr", detail, crash_log)
+        # Reachability is not a PoV.  A confirmed finding requires a concrete
+        # crashing/sanitizer input that can be replayed against the original.
+        return PoVResult(False, bug_class, "angr", detail, crash_log, reached=True)
     return PoVResult(
         False, bug_class, "angr",
         f"angr could not reach sink {sink_addr:#x} in {payload.get('steps', 0)} steps",
@@ -256,15 +259,32 @@ def confirm_with_aflpp(binary: str | Path, sink: str, bug_class: str,
             # real crash inputs; README.txt and friends must never false-confirm.
             crashes = list((out / "default" / "crashes").glob("id:*")) if out.exists() else []
             if crashes:
-                return PoVResult(True, bug_class, "aflpp",
-                                 f"AFL++ found {len(crashes)} crash inputs",
-                                 r.stderr[-2000:])
+                try:
+                    crash_bytes = crashes[0].read_bytes()[:256]
+                except OSError:
+                    crash_bytes = b""
+                return PoVResult(
+                    False,
+                    bug_class,
+                    "aflpp",
+                    f"AFL++ found {len(crashes)} crash inputs; crash site is not "
+                    "verified against the requested sink",
+                    crash_bytes.hex(),
+                    reached=True,
+                )
             return PoVResult(False, bug_class, "aflpp", "AFL++ ran, no crash found",
                              r.stderr[-1000:])
         except subprocess.TimeoutExpired:
             crashes = list((out / "default" / "crashes").glob("id:*")) if out.exists() else []
             if crashes:
-                return PoVResult(True, bug_class, "aflpp", "AFL++ found crash before timeout")
+                return PoVResult(
+                    False,
+                    bug_class,
+                    "aflpp",
+                    "AFL++ found crash inputs before timeout; crash site is not "
+                    "verified against the requested sink",
+                    reached=True,
+                )
             return PoVResult(False, bug_class, "aflpp", "AFL++ timed out, no crash")
         except Exception as exc:  # noqa: BLE001
             return PoVResult(False, bug_class, "aflpp", f"AFL++ error: {exc}")

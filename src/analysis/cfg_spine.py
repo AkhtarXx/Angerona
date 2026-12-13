@@ -41,11 +41,14 @@ def _norm_hex(addr: Any) -> str:
         if isinstance(addr, int):
             return f"0x{addr & 0xFFFFFFFFFFFFFFFF:x}"
         s = str(addr).strip()
-        if s.lower().startswith("addr("):
-            s = s.lower().replace("addr(", "").replace(")", "")
-        if s.startswith("0x"):
-            return f"0x{int(s, 16) & 0xFFFFFFFFFFFFFFFF:x}"
-        return f"0x{int(s, 0) & 0xFFFFFFFFFFFFFFFF:x}"
+        lowered = s.lower()
+        if lowered.startswith("ram:"):
+            s = s[4:].strip()
+        elif lowered.startswith("addr(") and lowered.endswith(")"):
+            s = s[5:-1].strip()
+        if s.lower().startswith("0x"):
+            s = s[2:]
+        return f"0x{int(s, 16) & 0xFFFFFFFFFFFFFFFF:x}"
     except Exception:
         return str(addr)
 
@@ -322,6 +325,15 @@ class CFGSpine:
                 except Exception:
                     pass
 
+        # Ghidra/IDA labels: LAB_00401000, loc_401000, sub_401000.
+        for m in re.finditer(
+            r"\b(?:LAB|loc|sub|FUN|thunk)_([0-9a-fA-F]{3,})\b", text, re.IGNORECASE
+        ):
+            try:
+                targets.append(int(m.group(1), 16) & 0xFFFFFFFFFFFFFFFF)
+            except Exception:
+                pass
+
         # General hex numbers.  Pick the most-likely-code candidate by preferring
         # values near the base address over tiny constants or obviously huge
         # ones.  Relative short jumps are also accepted.
@@ -414,6 +426,23 @@ class CFGSpine:
                 continue
             seen.add(addr_int)
             unique.append(instr)
+        # REDump function-mode output historically omitted instruction size.
+        # Infer it from the next instruction address so fall-through edges work.
+        for idx in range(len(unique) - 1):
+            current = unique[idx]
+            try:
+                size = int(current.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size <= 0:
+                delta = (
+                    self._address_to_int(unique[idx + 1].get("address"))
+                    - self._address_to_int(current.get("address"))
+                )
+                if delta > 0:
+                    current["size"] = delta
+        if unique and int(unique[-1].get("size") or 0) <= 0:
+            unique[-1]["size"] = 1
         return unique
 
     # --------------------------------------------------------------------- indirect flow recovery

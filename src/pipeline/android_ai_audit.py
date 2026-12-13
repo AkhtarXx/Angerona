@@ -746,6 +746,7 @@ def materialize_android_ai_evidence(ws: RunWorkspace, report: AuditReport) -> di
         native_lane_epoch_id=report.metadata.get("native_static_evidence", {}).get(
             "native_lane_epoch_id", ""
         ),
+        native_lane_refused=bool(report.metadata.get("native_lane_refused")),
         progress_callback=publish_pre_ai_progress,
         deadline_monotonic=float(
             report.metadata.get("pre_ai_budget", {}).get("deadline_monotonic", 0.0)
@@ -1929,7 +1930,13 @@ def run_android_ai_swarm(
     native_static = report.metadata.get("native_static_evidence", {})
     if not isinstance(native_static, dict) or native_static.get("launch_blocked"):
         raise RuntimeError("native ownership routing prevents Android AI launch")
-    routed = bool(native_static.get("ownership_manifest_path") or native_static.get("native_universe_path") or native_static.get("native_lane_epoch_id"))
+    routed = all(
+        (
+            native_static.get("ownership_manifest_path"),
+            native_static.get("native_universe_path"),
+            native_static.get("native_lane_epoch_id"),
+        )
+    )
     if routed:
         _routing, selected, policy_events, routing_binding = native_routing_context(
             native_static.get("ownership_manifest_path", ""),
@@ -1941,13 +1948,17 @@ def run_android_ai_swarm(
         if hold_targets or native_static.get("native_routing") != routing_binding:
             raise RuntimeError("Android AI launch routing binding/HOLD check failed")
     else:
-        from src.analysis.android_binary_inventory import require_non_native_artifacts
-        require_non_native_artifacts(workspace.code_dir / "android_artifacts")
-        if native_static.get("records") or any(
-            item.get("format") == "elf"
-            for item in report.metadata.get("binary_inventory", {}).get("members", [])
-        ):
-            raise RuntimeError("native artifacts require signed ownership routing")
+        if native_static.get("status") == "refusal":
+            # Native lane refused, but non-native evidence is still auditable.
+            report.metadata["native_lane_refused"] = True
+        else:
+            from src.analysis.android_binary_inventory import require_non_native_artifacts
+            require_non_native_artifacts(workspace.code_dir / "android_artifacts")
+            if native_static.get("records") or any(
+                item.get("format") == "elf"
+                for item in report.metadata.get("binary_inventory", {}).get("members", [])
+            ):
+                raise RuntimeError("native artifacts require signed ownership routing")
     routed_evidence_output = (
         workspace.code_dir / "android_artifacts" / "_angerona_binary_evidence"
     )

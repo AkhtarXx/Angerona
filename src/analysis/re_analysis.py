@@ -327,7 +327,20 @@ def run_re_analysis(code_dir: str | Path,
     try:
         from .pcode_struct import recover_structs_from_decompiled
         from .variant_analysis import find_variants
-        structs = recover_structs_from_decompiled(d)
+        pointer_size = 8
+        binary_format = "elf"
+        analysis_path = d / "analysis.json"
+        if analysis_path.is_file():
+            metadata = (json.loads(analysis_path.read_text(encoding="utf-8")).get("metadata") or {})
+            try:
+                pointer_size = int(metadata.get("pointer_size") or 8)
+            except (TypeError, ValueError):
+                pointer_size = 8
+            if "pe" in str(metadata.get("executable_format") or "").lower():
+                binary_format = "pe"
+        structs = recover_structs_from_decompiled(
+            d, pointer_size=pointer_size, binary_format=binary_format
+        )
         out["passes"]["bcrl_struct"] = {
             "candidate_structs": [s.as_dict() for s in structs],
             "method_note": (

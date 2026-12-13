@@ -324,6 +324,12 @@ public class REDump extends GhidraScript {
                     f.add(kvb("decompilation_complete", decompilationSucceeded(c)));
                     decompiled++;
                 }
+                // Full 20k-function exports intentionally omit instruction text
+                // (size); selected/key-function exports include it so CFGSpine
+                // has real instruction nodes instead of synthetic C-line blocks.
+                if (maxFuncs > 0) {
+                    f.add(kv("disassembly", disassemblyArr(fn)));
+                }
             }
             items.add(obj(f));
         }
@@ -1622,7 +1628,15 @@ public class REDump extends GhidraScript {
             List<String> f = new ArrayList<>();
             f.add(kvs("address", in.getAddress().toString()));
             f.add(kvs("mnemonic", in.getMnemonicString()));
+            StringBuilder operands = new StringBuilder();
+            int operandCount = in.getNumOperands();
+            for (int oi = 0; oi < operandCount; oi++) {
+                if (oi > 0) operands.append(", ");
+                operands.append(in.getDefaultOperandRepresentation(oi));
+            }
+            f.add(kvs("operands", restrictedText(operands.toString())));
             f.add(kvs("text", restrictedText(in.toString())));
+            f.add(kvn("size", in.getLength()));
             items.add(obj(f));
         }
         return arr(items);
