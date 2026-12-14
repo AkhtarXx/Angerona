@@ -104,6 +104,57 @@ def _bounded_table(blob: bytes, size: int, offset: int, width: int, name: str) -
         raise ValueError(f"{name}-table-out-of-bounds")
 
 
+def _dex_string(blob: bytes, string_ids_off: int, string_ids_size: int, idx: int) -> str:
+    if idx < 0 or idx >= string_ids_size:
+        return ""
+    data_off = _u32(blob, string_ids_off + idx * 4)
+    if data_off < _HEADER_SIZE or data_off >= len(blob):
+        return ""
+    _utf16_len, cur = _uleb128(blob, data_off)
+    end = blob.find(b"\x00", cur, min(cur + 4096, len(blob)))
+    if end < 0:
+        end = min(cur + 4096, len(blob))
+    return bytes(blob[cur:end]).decode("utf-8", errors="replace")
+
+
+def _dex_type_desc(
+    blob: bytes,
+    type_ids_off: int,
+    type_ids_size: int,
+    string_ids_off: int,
+    string_ids_size: int,
+    type_idx: int,
+) -> str:
+    if type_idx < 0 or type_idx >= type_ids_size:
+        return ""
+    str_idx = _u32(blob, type_ids_off + type_idx * 4)
+    return _dex_string(blob, string_ids_off, string_ids_size, str_idx)
+
+
+def _dex_method_key(
+    blob: bytes,
+    method_ids_off: int,
+    proto_ids_off: int,
+    proto_ids_size: int,
+    type_ids_off: int,
+    type_ids_size: int,
+    string_ids_off: int,
+    string_ids_size: int,
+    method_idx: int,
+) -> tuple[str, str, str]:
+    off = method_ids_off + method_idx * 8
+    class_idx, proto_idx, name_idx = struct.unpack_from("<HHI", blob, off)
+    cls = _dex_type_desc(
+        blob, type_ids_off, type_ids_size, string_ids_off, string_ids_size, class_idx
+    )
+    name = _dex_string(blob, string_ids_off, string_ids_size, name_idx)
+    shorty = ""
+    if proto_idx < proto_ids_size:
+        shorty_idx = _u32(blob, proto_ids_off + proto_idx * 12)
+        shorty = _dex_string(blob, string_ids_off, string_ids_size, shorty_idx)
+    return (cls, name, shorty)
+
+
 def inventory_dex_bytes(blob: bytes) -> DexSemanticInventory:
     """Parse enough of a standard DEX to account for every declared method."""
     digest = hashlib.sha256(blob).hexdigest()
@@ -133,6 +184,10 @@ def inventory_dex_bytes(blob: bytes) -> DexSemanticInventory:
         _bounded_table(blob, method_ids_size, method_ids_off, 8, "method-ids")
         _bounded_table(blob, class_defs_size, class_defs_off, 32, "class-defs")
 
+        use_canonical_shape = bool(
+            string_ids_size > 0 and type_ids_size > 0 and proto_ids_size > 0
+        )
+        canonical_shapes: list[tuple[str, str, str, int, int, int]] = []
         defined_methods = 0
         code_methods = 0
         code_units = 0
@@ -178,8 +233,12 @@ def inventory_dex_bytes(blob: bytes) -> DexSemanticInventory:
                         raise ValueError(f"duplicate-defined-method-{method_index}")
                     seen_method_ids.add(method_index)
                     defined_methods += 1
-                    code_shape.update(struct.pack("<II", method_index, code_off != 0))
-                    code_semantics.update(struct.pack("<II", method_index, code_off != 0))
+                    has_code = int(code_off != 0)
+                    if not use_canonical_shape:
+                        code_shape.update(struct.pack("<II", method_index, has_code))
+                    code_semantics.update(struct.pack("<II", method_index, has_code))
+                    insns_size = 0
+                    tries_size = 0
                     if code_off:
                         if code_off < _HEADER_SIZE or code_off + 16 > len(blob):
                             raise ValueError(f"method-{method_index}-code-offset-out-of-bounds")
@@ -196,9 +255,10 @@ def inventory_dex_bytes(blob: bytes) -> DexSemanticInventory:
                             )
                         code_methods += 1
                         code_units += insns_size
-                        code_shape.update(struct.pack("<II", insns_size, tries_size))
+                        if not use_canonical_shape:
+                            code_shape.update(struct.pack("<II", insns_size, tries_size))
                         code_semantics.update(struct.pack(
-                            "<II5I", method_index, code_off != 0, registers_size,
+                            "<II5I", method_index, has_code, registers_size,
                             ins_size, outs_size, tries_size, insns_size,
                         ))
                         code_semantics.update(blob[code_off + 16:insns_end])
@@ -220,6 +280,26 @@ def inventory_dex_bytes(blob: bytes) -> DexSemanticInventory:
                                     _catch_all, handlers_end = _uleb128(blob, handlers_end)
                             code_semantics.update(blob[tries_off:tries_end])
                             code_semantics.update(blob[handlers_start:handlers_end])
+                    if use_canonical_shape:
+                        cls, mname, shorty = _dex_method_key(
+                            blob,
+                            method_ids_off,
+                            proto_ids_off, proto_ids_size,
+                            type_ids_off, type_ids_size,
+                            string_ids_off, string_ids_size,
+                            method_index,
+                        )
+                        canonical_shapes.append(
+                            (cls, mname, shorty, has_code, insns_size, tries_size)
+                        )
+
+        if use_canonical_shape:
+            for item in sorted(canonical_shapes):
+                code_shape.update(
+                    f"{item[0]}\0{item[1]}\0{item[2]}\0{item[3]}\0{item[4]}\0{item[5]}\n".encode(
+                        "utf-8", "replace"
+                    )
+                )
 
         result.status = "parsed"
         result.class_defs = class_defs_size
@@ -257,10 +337,18 @@ def inventory_smali_tree(root: str | Path) -> dict[str, Any]:
     instructions = 0
     in_method = False
     current_has_code = False
+    current_method_no_code = False
+    annotation_depth = 0
+    data_block_depth = 0
     unreadable: list[str] = []
     tree_digest = hashlib.sha256()
     semantic_digest = hashlib.sha256()
     for path in files:
+        in_method = False
+        current_has_code = False
+        current_method_no_code = False
+        annotation_depth = 0
+        data_block_depth = 0
         try:
             relative = path.relative_to(base).as_posix().encode("utf-8", "surrogateescape")
             tree_digest.update(len(relative).to_bytes(8, "big"))
@@ -286,15 +374,43 @@ def inventory_smali_tree(root: str | Path) -> dict[str, Any]:
                         methods += 1
                         in_method = True
                         current_has_code = False
+                        annotation_depth = 0
+                        data_block_depth = 0
+                        # Abstract and native methods never carry a DEX code_item,
+                        # even when they declare parameter/method annotations.
+                        header_tokens = line.split()
+                        current_method_no_code = (
+                            "abstract" in header_tokens[:-1]
+                            or "native" in header_tokens[:-1]
+                        )
                     elif in_method and re.match(r"^\s*\.end\s+method(?:\s|$)", line):
-                        if current_has_code:
+                        if current_has_code and not current_method_no_code:
                             code_methods += 1
                         in_method = False
+                        current_method_no_code = False
+                        annotation_depth = 0
+                        data_block_depth = 0
                     elif in_method:
                         stripped = line.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        if re.match(r"^\.(?:annotation|subannotation)(?:\s|$)", stripped):
+                            annotation_depth += 1
+                            continue
+                        if re.match(r"^\.end\s+(?:annotation|subannotation)(?:\s|$)", stripped):
+                            annotation_depth = max(0, annotation_depth - 1)
+                            continue
+                        if re.match(r"^\.(?:array-data|packed-switch|sparse-switch)(?:\s|$)", stripped):
+                            data_block_depth += 1
+                            continue
+                        if re.match(r"^\.end\s+(?:array-data|packed-switch|sparse-switch)(?:\s|$)", stripped):
+                            data_block_depth = max(0, data_block_depth - 1)
+                            continue
                         if (
-                            stripped
-                            and not stripped.startswith((".", ":", "#"))
+                            annotation_depth == 0
+                            and data_block_depth == 0
+                            and not current_method_no_code
+                            and not stripped.startswith((".", ":"))
                         ):
                             instructions += 1
                             current_has_code = True
@@ -311,6 +427,85 @@ def inventory_smali_tree(root: str | Path) -> dict[str, Any]:
         "unreadable": unreadable,
         "tree_sha256": tree_digest.hexdigest(),
         "semantic_tree_sha256": semantic_digest.hexdigest(),
+    }
+
+
+def inventory_existing_smali_tree(smali_dirs: list[str | Path]) -> dict[str, Any]:
+    """Aggregate lossless Smali class/method counts across pre-decoded directories."""
+    per_dir: list[dict[str, Any]] = []
+    total_files = 0
+    total_classes = 0
+    total_methods = 0
+    total_code_methods = 0
+    total_instructions = 0
+    unreadable: list[str] = []
+    combined_tree = hashlib.sha256()
+    combined_semantic = hashlib.sha256()
+    for raw_dir in smali_dirs:
+        directory = Path(raw_dir)
+        item = inventory_smali_tree(directory)
+        per_dir.append({"dir": str(directory), **item})
+        total_files += int(item.get("files", 0))
+        total_classes += int(item.get("classes", 0))
+        total_methods += int(item.get("methods", 0))
+        total_code_methods += int(item.get("code_methods", 0))
+        total_instructions += int(item.get("instructions", 0))
+        unreadable.extend(item.get("unreadable", []))
+        combined_tree.update(str(item.get("tree_sha256", "")).encode("ascii"))
+        combined_semantic.update(str(item.get("semantic_tree_sha256", "")).encode("ascii"))
+    return {
+        "status": "success" if total_files > 0 and not unreadable else "partial",
+        "files": total_files,
+        "classes": total_classes,
+        "methods": total_methods,
+        "code_methods": total_code_methods,
+        "instructions": total_instructions,
+        "unreadable": unreadable,
+        "tree_sha256": combined_tree.hexdigest(),
+        "semantic_tree_sha256": combined_semantic.hexdigest(),
+        "dirs": per_dir,
+    }
+
+
+def reconcile_dex_with_smali_dir(
+    dex_path: str | Path,
+    smali_dir: str | Path,
+) -> dict[str, Any]:
+    """Reconcile a DEX binary against an already-decoded apktool Smali directory."""
+    source = Path(dex_path).expanduser().resolve()
+    target_dir = Path(smali_dir).expanduser().resolve()
+    expected = inventory_dex(source)
+    if expected.status != "parsed":
+        return {
+            "status": "invalid-dex",
+            "complete": False,
+            "expected": expected.as_dict(),
+            "observed": {},
+            "reused_existing_smali": True,
+            "output": str(target_dir),
+            "input_sha256": expected.sha256,
+        }
+    observed = inventory_smali_tree(target_dir)
+    complete = bool(
+        observed.get("status") == "success"
+        and observed.get("classes") == expected.class_defs
+        and observed.get("methods") == expected.defined_methods
+        and observed.get("code_methods") == expected.code_methods
+    )
+    return {
+        "status": "success" if complete else "partial",
+        "complete": complete,
+        "expected": expected.as_dict(),
+        "observed": observed,
+        "apktool_status": "reused",
+        "apktool_errors": [],
+        "reassembly": {"status": "skipped", "reason": "reused_existing_smali"},
+        "bytecode_shape_complete": False,
+        "roundtrip_verified": False,
+        "reused_existing_smali": True,
+        "output": str(target_dir),
+        "input_sha256": expected.sha256,
+        "smali_tree_sha256": observed["tree_sha256"],
     }
 
 
@@ -454,6 +649,7 @@ def disassemble_dex(
     *,
     timeout: int,
     deadline_monotonic: float | None = None,
+    verify_roundtrip: bool = True,
 ) -> dict[str, Any]:
     """Disassemble one raw DEX by wrapping it as a one-member APK for apktool."""
     source = Path(dex_path).expanduser().resolve()
@@ -503,30 +699,42 @@ def disassemble_dex(
     decoder_semantically_complete = bool(
         decoded.status == "success" or dex_only_manifest_limitation
     )
-    reassembly = _reassemble_smali_tree(
-        destination,
-        timeout=timeout,
-        deadline_monotonic=deadline_monotonic,
-    )
-    rebuilt = reassembly.get("inventory", {})
-    bytecode_shape_complete = bool(
-        reassembly.get("status") == "success"
-        and rebuilt.get("status") == "parsed"
-        and rebuilt.get("class_defs") == expected.class_defs
-        and rebuilt.get("method_ids") == expected.method_ids
-        and rebuilt.get("defined_methods") == expected.defined_methods
-        and rebuilt.get("code_methods") == expected.code_methods
-        and rebuilt.get("code_units") == expected.code_units
-        and rebuilt.get("code_shape_sha256") == expected.code_shape_sha256
-        and reassembly.get("semantic_roundtrip_complete") is True
-    )
-    complete = bool(
-        decoder_semantically_complete
-        and observed["status"] == "success"
-        and observed["classes"] == expected.class_defs
-        and observed["methods"] == expected.defined_methods
-        and bytecode_shape_complete
-    )
+    if verify_roundtrip:
+        reassembly = _reassemble_smali_tree(
+            destination,
+            timeout=timeout,
+            deadline_monotonic=deadline_monotonic,
+        )
+        rebuilt = reassembly.get("inventory", {})
+        bytecode_shape_complete = bool(
+            reassembly.get("status") == "success"
+            and rebuilt.get("status") == "parsed"
+            and rebuilt.get("class_defs") == expected.class_defs
+            and rebuilt.get("method_ids") == expected.method_ids
+            and rebuilt.get("defined_methods") == expected.defined_methods
+            and rebuilt.get("code_methods") == expected.code_methods
+            and rebuilt.get("code_units") == expected.code_units
+            and rebuilt.get("code_shape_sha256") == expected.code_shape_sha256
+            and reassembly.get("semantic_roundtrip_complete") is True
+        )
+        complete = bool(
+            decoder_semantically_complete
+            and observed["status"] == "success"
+            and observed["classes"] == expected.class_defs
+            and observed["methods"] == expected.defined_methods
+            and observed["code_methods"] == expected.code_methods
+            and bytecode_shape_complete
+        )
+    else:
+        reassembly = {"status": "skipped", "reason": "verify_roundtrip=False"}
+        bytecode_shape_complete = False
+        complete = bool(
+            decoder_semantically_complete
+            and observed["status"] == "success"
+            and observed["classes"] == expected.class_defs
+            and observed["methods"] == expected.defined_methods
+            and observed["code_methods"] == expected.code_methods
+        )
     receipt_path = destination / "ANGERONA_DEX_SEMANTIC_RECEIPT.json"
     receipt = {
         "schema_version": 2,
@@ -537,6 +745,7 @@ def disassemble_dex(
         "observed": observed,
         "apktool_status": decoded.status,
         "dex_only_manifest_limitation": dex_only_manifest_limitation,
+        "roundtrip_verified": bool(verify_roundtrip),
         "reassembly": reassembly,
         "bytecode_shape_complete": bytecode_shape_complete,
     }
@@ -554,6 +763,7 @@ def disassemble_dex(
         "observed": observed,
         "apktool_status": decoded.status,
         "apktool_errors": list(decoded.errors),
+        "roundtrip_verified": bool(verify_roundtrip),
         "reassembly": reassembly,
         "bytecode_shape_complete": bytecode_shape_complete,
         "dex_only_manifest_limitation": dex_only_manifest_limitation,

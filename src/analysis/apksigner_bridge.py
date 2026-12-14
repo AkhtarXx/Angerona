@@ -136,12 +136,21 @@ def _extract_certs_via_apksigner(apk: Path, timeout: int) -> tuple[list[CertInfo
     if r.returncode != 0:
         return [], [f"apksigner rc={r.returncode}: {(r.stderr or '')[-200:]}"]
     certs: list[CertInfo] = []
-    for line in (r.stdout or "").splitlines():
-        line = line.strip()
-        if "certificate SHA-256 digest:" in line.lower():
-            fp = line.split(":", 1)[-1].strip().lower().replace(":", "")
-            if fp and fp not in {c.sha256 for c in certs}:
-                certs.append(CertInfo(sha256=fp))
+    seen: set[str] = set()
+    current_subject = ""
+    for raw_line in (r.stdout or "").splitlines():
+        line = raw_line.strip()
+        lower = line.lower()
+        if "certificate dn:" in lower and "source stamp" not in lower:
+            current_subject = line.split(":", 1)[-1].strip()
+            continue
+        if "certificate sha-256 digest:" in lower:
+            if "source stamp" in lower and certs:
+                continue
+            fp = line.split(":", 1)[-1].strip().lower().replace(":", "").replace(" ", "")
+            if fp and fp not in seen:
+                seen.add(fp)
+                certs.append(CertInfo(sha256=fp, subject=current_subject))
     return certs, errors
 
 

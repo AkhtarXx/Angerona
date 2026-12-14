@@ -16,6 +16,8 @@ Design (per professional critique):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -24,6 +26,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..config import Config
 from ..subprocess_observability import (
@@ -63,6 +66,7 @@ class JadxResult:
     status: str                     # success | unavailable | partial | skipped
     apk_path: str
     classes_count: int = 0
+    user_classes_count: int = 0
     findings: list[dict] = field(default_factory=list)
     exported_components: list[dict] = field(default_factory=list)
     permissions_requested: list[str] = field(default_factory=list)
@@ -71,18 +75,23 @@ class JadxResult:
     note: str = ""
     errors: list[str] = field(default_factory=list)
     attempt_log: dict = field(default_factory=dict)
+    output_dir: str = ""
+    source_index: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
             "status": self.status,
             "apk_path": self.apk_path,
             "classes_count": self.classes_count,
+            "user_classes_count": self.user_classes_count,
             "findings": self.findings,
             "exported_components": self.exported_components,
             "permissions_requested": self.permissions_requested,
             "jadx_binary": self.jadx_binary,
             "exit_code": self.exit_code,
             "attempt_log": self.attempt_log,
+            "output_dir": self.output_dir,
+            "source_index": self.source_index,
             "note": self.note,
             "errors": self.errors,
         }
@@ -126,6 +135,197 @@ _MANIFEST_COMPONENT_TAG = re.compile(r"<(activity|service|provider|receiver)[^>]
 _MANIFEST_EXPORTED_FLAG = re.compile(r"android:exported=\"true\"")
 _MANIFEST_NAME_ATTR = re.compile(r"android:name=\"([^\"]+)\"")
 _MANIFEST_PERMISSION = re.compile(r"<uses-permission[^>]*?android:name=\"([^\"]+)\"")
+
+
+_MANIFEST_PACKAGE_ATTR = re.compile(r"<manifest\b[^>]*\bpackage=\"([^\"]+)\"")
+
+_LIBRARY_PACKAGE_PREFIXES: tuple[str, ...] = (
+    "androidx/",
+    "android/support/",
+    "android/arch/",
+    "kotlin/",
+    "kotlinx/",
+    "com/google/android/",
+    "com/google/common/",
+    "com/google/gson/",
+    "com/google/protobuf/",
+    "com/google/firebase/",
+    "com/google/crypto/",
+    "com/google/errorprone/",
+    "com/google/j2objc/",
+    "com/google/flatbuffers/",
+    "com/google/thirdparty/",
+    "com/google/devtools/",
+    "com/google/zxing/",
+    "com/android/",
+    "dagger/",
+    "javax/",
+    "java/",
+    "org/jetbrains/",
+    "org/intellij/",
+    "org/apache/",
+    "org/json/",
+    "org/slf4j/",
+    "org/xml/",
+    "org/w3c/",
+    "org/checkerframework/",
+    "okhttp3/",
+    "okio/",
+    "retrofit2/",
+    "io/reactivex/",
+    "io/flutter/",
+    "io/grpc/",
+    "io/netty/",
+    "com/squareup/",
+    "com/bumptech/",
+    "com/facebook/",
+    "com/badlogic/",
+    "com/fasterxml/",
+    "rx/",
+    "net/bytebuddy/",
+    "dalvik/",
+    "sun/",
+    "jdk/",
+)
+
+_BOILERPLATE_BASENAMES = frozenset({
+    "R.java",
+    "BuildConfig.java",
+})
+
+
+def _extract_package_from_manifest(manifest_text: str) -> str:
+    if not manifest_text:
+        return ""
+    m = _MANIFEST_PACKAGE_ATTR.search(manifest_text)
+    return m.group(1).strip() if m else ""
+
+
+def _count_java_files(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    sources = root / "sources"
+    base = sources if sources.is_dir() else root
+    count = 0
+    for _dir, _dirs, files in os.walk(base):
+        for fname in files:
+            if fname.endswith(".java"):
+                count += 1
+    return count
+
+
+def _is_boilerplate_java(rel_posix: str) -> bool:
+    name = rel_posix.rsplit("/", 1)[-1]
+    return name in _BOILERPLATE_BASENAMES or name.startswith("R$")
+
+
+def _user_file_sort_key(rel_posix: str, pkg_prefix: str) -> tuple[int, int, str]:
+    in_pkg = 0 if (pkg_prefix and rel_posix.startswith(pkg_prefix)) else 1
+    boilerplate = 1 if _is_boilerplate_java(rel_posix) else 0
+    return (in_pkg, boilerplate, rel_posix)
+
+
+def rank_decompiled_java_sources(
+    source_root: str | Path,
+    package_name: str = "",
+) -> dict[str, Any]:
+    """Partition decompiled JADX `.java` files into ranked user-app vs library trees.
+
+    Matches the manifest ``package_name`` prefix FIRST (so packages like
+    ``com.google.ctf.game`` are never misclassified as Google libraries), then
+    surfaces non-library R8-minified top-level packages (e.g. ``b7/w.java``,
+    ``r7/m0.java``) ahead of AndroidX / Kotlin / Compose / Hilt / framework bloat.
+    """
+    root = Path(source_root)
+    base = root / "sources" if (root / "sources").is_dir() else root
+    pkg = (package_name or "").strip()
+    pkg_prefix = pkg.replace(".", "/") + "/" if pkg else ""
+
+    all_rel: list[str] = []
+    if base.is_dir():
+        for java_file in base.rglob("*.java"):
+            try:
+                all_rel.append(java_file.relative_to(base).as_posix())
+            except ValueError:
+                all_rel.append(java_file.name)
+    all_rel.sort()
+
+    primary_package_files: list[str] = []
+    non_library_candidates: list[str] = []
+    library_framework_files: list[str] = []
+
+    for rel in all_rel:
+        if pkg_prefix and rel.startswith(pkg_prefix):
+            primary_package_files.append(rel)
+        elif any(rel.startswith(prefix) for prefix in _LIBRARY_PACKAGE_PREFIXES):
+            library_framework_files.append(rel)
+        else:
+            non_library_candidates.append(rel)
+
+    primary_package_files.sort(key=lambda p: _user_file_sort_key(p, pkg_prefix))
+    non_library_candidates.sort(key=lambda p: _user_file_sort_key(p, pkg_prefix))
+    user_app_files = primary_package_files + non_library_candidates
+
+    return {
+        "package_name": pkg,
+        "source_root": str(base),
+        "total_java_files": len(all_rel),
+        "user_app_count": len(user_app_files),
+        "primary_package_count": len(primary_package_files),
+        "r8_or_other_candidate_count": len(non_library_candidates),
+        "library_framework_count": len(library_framework_files),
+        "primary_package_files": primary_package_files,
+        "r8_or_other_candidates": non_library_candidates,
+        "user_app_files": user_app_files,
+        "library_framework_files": library_framework_files,
+        "top_user_files": user_app_files[:50],
+    }
+
+
+def _safe_publish_directory(staging: Path, destination: Path) -> None:
+    """Publish staged JADX tree cleanly on both POSIX and Windows."""
+    if os.name == "posix":
+        try:
+            atomic_publish_directory(staging, destination)
+            return
+        except OSError:
+            if destination.is_dir() and not staging.exists():
+                return
+    staging = staging.resolve()
+    destination = destination.absolute()
+    if destination.is_dir() and not staging.exists():
+        return
+    if not staging.is_dir() or staging.is_symlink():
+        raise OSError("staged evidence tree must be a real directory")
+    if destination.is_symlink():
+        raise OSError("refusing to replace symlinked evidence destination")
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.move(str(staging), str(destination))
+
+
+def _safe_persist_bounded_log(
+    source: Path, destination: Path, *, limit: int = 4 * 1024**2
+) -> dict[str, object]:
+    """Persist bounded diagnostic log on both POSIX and Windows."""
+    if os.name == "posix":
+        return persist_bounded_log(source, destination, limit=limit)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        size = source.stat().st_size
+        with source.open("rb") as stream:
+            if size > limit:
+                stream.seek(size - limit)
+            data = stream.read(limit)
+        destination.write_bytes(data)
+        return {
+            "path": str(destination.resolve()),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "truncated": size > len(data),
+        }
+    except OSError:
+        return {"path": "", "sha256": "", "bytes": 0, "truncated": False}
 
 
 def _parse_jadx_sources(source_dirs: list[Path]) -> tuple[list[dict], list[str], int]:
@@ -304,6 +504,7 @@ def analyze_apk(
     memory_limit_mb: int = 2048,
     keep_output: str | Path | None = None,
     deadline_monotonic: float | None = None,
+    package_name: str = "",
 ) -> JadxResult:
     """Run jadx headless on an APK and return a structured :class:`JadxResult`.
 
@@ -314,7 +515,7 @@ def analyze_apk(
     Graceful degradation:
       * JADX unavailable -> status="unavailable" (caller skips gracefully)
       * APK unreadable -> status="skipped" (never a crash)
-      * partial output -> status="partial" (results retained with errors list)
+      * partial output -> status="partial" (recovered `.java` tree preserved!)
     """
     apk_path = Path(apk_path).expanduser().resolve()
     if not apk_path.is_file():
@@ -340,6 +541,7 @@ def analyze_apk(
         pre_extracted_manifest = b""
 
     publish_dir = Path(keep_output).expanduser().resolve() if keep_output else None
+    tmp: tempfile.TemporaryDirectory[str] | None = None
     out_dir: Path
     if publish_dir is None:
         tmp = tempfile.TemporaryDirectory(prefix="jadx-")
@@ -349,6 +551,9 @@ def analyze_apk(
         out_dir = Path(tempfile.mkdtemp(
             prefix=f".{publish_dir.name}.staging-", dir=publish_dir.parent
         ))
+    # Keep JADX's internal cache outside out_dir so cache churn during a stuck
+    # decompilation pass never resets the output-directory idle watchdog.
+    cache_dir = Path(tempfile.mkdtemp(prefix="jadx-cache-"))
 
     manifest_text = ""
     exported_components: list[dict] = []
@@ -368,7 +573,7 @@ def analyze_apk(
     env.pop("_JAVA_OPTIONS", None)
     heap_mb = max(256, min(int(memory_limit_mb), 8192))
     env["JAVA_OPTS"] = f"-Xmx{heap_mb}m"
-    env["JADX_CACHE_DIR"] = str(out_dir / ".jadx-cache")
+    env["JADX_CACHE_DIR"] = str(cache_dir)
     cpu_count = max(1, os.cpu_count() or 1)
     jadx_threads = max(1, min(8, cpu_count, max(1, heap_mb // 512)))
     cmd = [
@@ -382,9 +587,10 @@ def analyze_apk(
         str(apk_path),
     ]
 
-    # A fixed wall timeout is wrong for large APKs: a healthy decompiler may
-    # continuously publish thousands of source files for hours. Monitor the
-    # output tree and reset the idle deadline whenever bytes/files/mtime move.
+    # Monitor out_dir (actual decompiled .java/resource writes) with
+    # cpu_is_progress=False so JADX's stuck-at-88% heartbeat logs and 100%-CPU
+    # spins cannot reset the idle watchdog indefinitely, and enforce a finite
+    # wall-clock timeout cap.
     log_parent = publish_dir.parent if publish_dir is not None else out_dir.parent
     log_handle = tempfile.NamedTemporaryFile(
         prefix=f".{out_dir.name}.angerona-jadx-",
@@ -394,202 +600,294 @@ def analyze_apk(
     )
     log_path = Path(log_handle.name)
     log_handle.close()
-    try:
-        configured_idle = int(os.environ.get("ANGERONA_JADX_IDLE_TIMEOUT_SECONDS", "900"))
-    except ValueError:
-        configured_idle = 900
-    try:
-        configured_wall = int(os.environ.get("ANGERONA_JADX_WALL_TIMEOUT_SECONDS", "86400"))
-    except ValueError:
-        configured_wall = 86_400
-    idle_timeout = max(60, min(max(timeout, configured_idle), 7_200))
-    wall_timeout = max(idle_timeout, min(max(configured_wall, idle_timeout), 172_800))
+
+    requested_timeout = max(1, int(timeout))
+    env_idle = (
+        os.environ.get("ANGERONA_ANDROID_JADX_IDLE_TIMEOUT_SECONDS")
+        or os.environ.get("ANGERONA_JADX_IDLE_TIMEOUT_SECONDS")
+    )
+    if env_idle is not None:
+        try:
+            idle_timeout: float = float(max(1, min(int(env_idle), 7_200)))
+        except ValueError:
+            idle_timeout = float(min(requested_timeout, 90))
+    else:
+        idle_timeout = float(min(requested_timeout, 90))
+
+    env_wall = (
+        os.environ.get("ANGERONA_ANDROID_JADX_WALL_TIMEOUT_SECONDS")
+        or os.environ.get("ANGERONA_JADX_WALL_TIMEOUT_SECONDS")
+    )
+    default_wall = (
+        min(max(requested_timeout * 3, 180), 420)
+        if requested_timeout >= 60
+        else max(int(idle_timeout), min(requested_timeout * 3, 420))
+    )
+    if env_wall is not None:
+        try:
+            wall_timeout: float = float(max(int(idle_timeout), min(int(env_wall), 172_800)))
+        except ValueError:
+            wall_timeout = float(max(int(idle_timeout), default_wall))
+    else:
+        wall_timeout = float(max(int(idle_timeout), default_wall))
+
     if deadline_monotonic is not None:
         remaining = max(0.001, deadline_monotonic - time.monotonic())
         wall_timeout = min(wall_timeout, remaining)
         idle_timeout = min(idle_timeout, wall_timeout)
+
     try:
         max_attempts = max(1, min(
-            int(os.environ.get("ANGERONA_JADX_ATTEMPTS", "2")), 3
+            int(os.environ.get("ANGERONA_JADX_ATTEMPTS", "1")), 3
         ))
     except ValueError:
-        max_attempts = 2
-    for attempt in range(1, max_attempts + 1):
-        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            status = "partial"
-            errors.append("jadx aggregate pre-AI deadline exhausted")
-            break
-        if attempt > 1:
-            # A retry is a new attempt, never a continuation of possibly stale
-            # partial files. Reduce concurrency to lower JVM pressure.
-            shutil.rmtree(out_dir, ignore_errors=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            env["JADX_CACHE_DIR"] = str(out_dir / ".jadx-cache")
-            thread_index = cmd.index("--threads-count") + 1
-            cmd[thread_index] = str(max(1, int(cmd[thread_index]) // 2))
-        try:
-            attempt_wall = wall_timeout
-            if deadline_monotonic is not None:
-                attempt_wall = min(
-                    attempt_wall,
-                    max(0.001, deadline_monotonic - time.monotonic()),
-                )
-            with log_path.open("ab") as log:
-                log.write(f"\nANGERONA_JADX_ATTEMPT {attempt}/{max_attempts}\n".encode())
-                log.flush()
-                result = observed_progress_run(
-                    cmd,
-                    progress_path=log_path,
-                    idle_timeout=min(idle_timeout, attempt_wall),
-                    wall_timeout=attempt_wall,
-                    poll_interval=1.0,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    cwd=str(out_dir),
-                    max_rss_bytes=max(
-                        heap_mb * 1024 * 1024,
-                        bounded_env_int(
-                            "ANGERONA_JADX_MAX_RSS_MB", 8192,
-                            minimum=1024, maximum=32768,
-                        ) * 1024 * 1024,
-                    ),
-                    max_processes=bounded_env_int(
-                        "ANGERONA_JADX_MAX_PROCESSES", 256,
-                        minimum=8, maximum=1024,
-                    ),
-                    resource_paths=[out_dir, log_path],
-                    max_output_bytes=bounded_env_int(
-                        "ANGERONA_JADX_MAX_OUTPUT_GIB", 24,
-                        minimum=1, maximum=256,
-                    ) * 1024**3,
-                    max_output_items=bounded_env_int(
-                        "ANGERONA_ANDROID_MAX_OUTPUT_ITEMS", 2_000_000,
-                        minimum=10_000, maximum=20_000_000,
-                    ),
-                    min_free_bytes=bounded_env_int(
-                        "ANGERONA_ANDROID_MIN_FREE_GIB", 8,
-                        minimum=1, maximum=128,
-                    ) * 1024**3,
-                )
-            exit_code = result.returncode
-            if exit_code == 0:
-                status = "success"
-                if attempt > 1:
-                    errors.append(f"jadx recovered on attempt {attempt}/{max_attempts}")
-                break
-            errors.append(f"jadx attempt {attempt}/{max_attempts} exited rc={exit_code}")
-            status = "partial"
-        except ProgressTimeoutExpired as exc:
-            status = "partial"
-            errors.append(
-                f"jadx attempt {attempt}/{max_attempts} {exc.reason} "
-                f"after {exc.elapsed_seconds:.1f}s "
-                f"(progress_bytes={exc.progress_bytes}; progress_items={exc.progress_items})"
-            )
-        except OSError as exc:
-            status = "unavailable"
-            errors.append(f"jadx attempt {attempt}/{max_attempts} spawn failed: {exc}")
-        if attempt == max_attempts:
-            try:
-                tail = log_path.read_text(errors="replace").strip()
-            except OSError:
-                tail = ""
-            if tail:
-                errors.append(f"jadx log tail: {tail[-400:]}")
+        max_attempts = 1
 
-    if status == "unavailable":
+    try:
+        for attempt in range(1, max_attempts + 1):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                status = "partial"
+                errors.append("jadx aggregate pre-AI deadline exhausted")
+                break
+            if attempt > 1:
+                # Only retry when the prior attempt wrote zero .java files;
+                # never wipe a recovered partial tree.
+                shutil.rmtree(out_dir, ignore_errors=True)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                env["JADX_CACHE_DIR"] = str(cache_dir)
+                thread_index = cmd.index("--threads-count") + 1
+                cmd[thread_index] = str(max(1, int(cmd[thread_index]) // 2))
+            try:
+                attempt_wall = wall_timeout
+                if deadline_monotonic is not None:
+                    attempt_wall = min(
+                        attempt_wall,
+                        max(0.001, deadline_monotonic - time.monotonic()),
+                    )
+                attempt_idle = min(idle_timeout, attempt_wall)
+                poll_interval = min(1.0, max(0.05, attempt_idle / 10.0))
+                with log_path.open("ab") as log:
+                    log.write(f"\nANGERONA_JADX_ATTEMPT {attempt}/{max_attempts}\n".encode())
+                    log.flush()
+                    result = observed_progress_run(
+                        cmd,
+                        progress_path=out_dir,
+                        idle_timeout=attempt_idle,
+                        wall_timeout=attempt_wall,
+                        poll_interval=poll_interval,
+                        cpu_is_progress=False,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
+                        cwd=str(out_dir),
+                        max_rss_bytes=max(
+                            heap_mb * 1024 * 1024,
+                            bounded_env_int(
+                                "ANGERONA_JADX_MAX_RSS_MB", 8192,
+                                minimum=1024, maximum=32768,
+                            ) * 1024 * 1024,
+                        ),
+                        max_processes=bounded_env_int(
+                            "ANGERONA_JADX_MAX_PROCESSES", 256,
+                            minimum=8, maximum=1024,
+                        ),
+                        resource_paths=[out_dir, log_path],
+                        max_output_bytes=bounded_env_int(
+                            "ANGERONA_JADX_MAX_OUTPUT_GIB", 24,
+                            minimum=1, maximum=256,
+                        ) * 1024**3,
+                        max_output_items=bounded_env_int(
+                            "ANGERONA_ANDROID_MAX_OUTPUT_ITEMS", 2_000_000,
+                            minimum=10_000, maximum=20_000_000,
+                        ),
+                        min_free_bytes=bounded_env_int(
+                            "ANGERONA_ANDROID_MIN_FREE_GIB", 8,
+                            minimum=1, maximum=128,
+                        ) * 1024**3,
+                    )
+                exit_code = result.returncode
+                if exit_code == 0:
+                    status = "success"
+                    if attempt > 1:
+                        errors.append(f"jadx recovered on attempt {attempt}/{max_attempts}")
+                    break
+                errors.append(f"jadx attempt {attempt}/{max_attempts} exited rc={exit_code}")
+                status = "partial"
+                if _count_java_files(out_dir) > 0:
+                    # JADX commonly exits rc=1/3 on a handful of obfuscated methods
+                    # after already writing thousands of clean .java files. Preserve
+                    # the recovered tree instead of wiping and retrying from scratch.
+                    break
+            except ProgressTimeoutExpired as exc:
+                status = "partial"
+                errors.append(
+                    f"jadx attempt {attempt}/{max_attempts} {exc.reason} "
+                    f"after {exc.elapsed_seconds:.1f}s "
+                    f"(progress_bytes={exc.progress_bytes}; progress_items={exc.progress_items})"
+                )
+                if _count_java_files(out_dir) > 0 or exc.reason == "wall-timeout":
+                    break
+            except OSError as exc:
+                status = "unavailable"
+                errors.append(f"jadx attempt {attempt}/{max_attempts} spawn failed: {exc}")
+            if attempt == max_attempts:
+                try:
+                    tail = log_path.read_text(errors="replace").strip()
+                except OSError:
+                    tail = ""
+                if tail:
+                    errors.append(f"jadx log tail: {tail[-400:]}")
+
+        if status == "unavailable":
+            attempt_log = (
+                _safe_persist_bounded_log(
+                    log_path,
+                    publish_dir.parent / f"{publish_dir.name}.ANGERONA_JADX_ATTEMPTS.log",
+                )
+                if publish_dir is not None else {}
+            )
+            log_path.unlink(missing_ok=True)
+            if publish_dir is not None:
+                shutil.rmtree(out_dir, ignore_errors=True)
+            return JadxResult(status=status, apk_path=str(apk_path),
+                              jadx_binary=str(cli), exit_code=exit_code,
+                              errors=errors,
+                              attempt_log=attempt_log,
+                              note="jadx spawn failed after bounded retries")
+
+        # Publish on full success OR on partial when JADX actually recovered
+        # `.java` files. Never overwrite an existing published tree with an empty
+        # failed attempt.
+        recovered_java_count = _count_java_files(out_dir)
+        should_publish = publish_dir is not None and (
+            status == "success"
+            or (status == "partial" and recovered_java_count > 0)
+        )
+        if should_publish and publish_dir is not None:
+            try:
+                _safe_publish_directory(out_dir, publish_dir)
+                out_dir = publish_dir
+            except OSError as exc:
+                status = "partial"
+                errors.append(f"jadx output publish failed: {exc}")
+
+        # Parse only this attempt's sources; jadx may place them under several roots.
+        sources_candidates: list[Path] = [d for d in (
+            out_dir / "sources",
+            out_dir / "res",
+            out_dir / "resources",
+            out_dir,
+        ) if d.is_dir()]
+        findings, errors_extra, classes_count = _parse_jadx_sources(sources_candidates)
+        errors.extend(errors_extra)
+        if errors_extra and status == "success":
+            status = "partial"
+
+        # Manifest for component_surface — try several locations in order, then fall
+        # back to the manifest we pre-extracted from the zip (when JADX extract/parse
+        # itself failed on malformed DEX).
+        manifest_text = ""
+        manifest_candidates = [
+            out_dir / "AndroidManifest.xml",
+            out_dir / "resources" / "AndroidManifest.xml",
+            out_dir / "res" / "AndroidManifest.xml",
+        ]
+        for cand in manifest_candidates:
+            if cand.is_file():
+                try:
+                    manifest_text = cand.read_text(errors="ignore")
+                    break
+                except OSError:
+                    continue
+        if not manifest_text and pre_extracted_manifest:
+            manifest_text = _decode_manifest_bytes(pre_extracted_manifest)
+            if not manifest_text:
+                errors.append(
+                    "manifest fallback: binary AndroidManifest.xml could not be decoded"
+                )
+        if manifest_text:
+            try:
+                exported_components, permissions = _parse_manifest(manifest_text)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"manifest parse failed: {exc}")
+
+        effective_package = (package_name or "").strip() or _extract_package_from_manifest(manifest_text)
+        source_index = (
+            rank_decompiled_java_sources(out_dir, effective_package)
+            if classes_count > 0
+            else {
+                "package_name": effective_package,
+                "source_root": str(out_dir),
+                "total_java_files": 0,
+                "user_app_count": 0,
+                "primary_package_count": 0,
+                "r8_or_other_candidate_count": 0,
+                "library_framework_count": 0,
+                "primary_package_files": [],
+                "r8_or_other_candidates": [],
+                "user_app_files": [],
+                "library_framework_files": [],
+                "top_user_files": [],
+            }
+        )
+        user_classes_count = int(source_index.get("user_app_count", 0))
+        published_path = str(out_dir) if (publish_dir is not None and out_dir == publish_dir) else ""
+        if published_path:
+            try:
+                index_path = publish_dir / "USER_CLASSES_INDEX.json"
+                index_tmp = publish_dir / ".USER_CLASSES_INDEX.json.tmp"
+                index_tmp.write_text(
+                    json.dumps(source_index, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(index_tmp, index_path)
+            except OSError as exc:
+                errors.append(f"failed writing USER_CLASSES_INDEX.json: {exc}")
+
+        note = (
+            f"{classes_count} classes decompiled ({user_classes_count} user-app)"
+            if classes_count
+            else "no classes decompiled"
+        )
+        if status == "partial":
+            note = note + f" (partial; {len(errors)} errors)"
         attempt_log = (
-            persist_bounded_log(
+            _safe_persist_bounded_log(
                 log_path,
                 publish_dir.parent / f"{publish_dir.name}.ANGERONA_JADX_ATTEMPTS.log",
             )
             if publish_dir is not None else {}
         )
-        log_path.unlink(missing_ok=True)
-        if publish_dir is not None:
-            shutil.rmtree(out_dir, ignore_errors=True)
-        return JadxResult(status=status, apk_path=str(apk_path),
-                          jadx_binary=str(cli), exit_code=exit_code,
-                          errors=errors,
-                          attempt_log=attempt_log,
-                          note="jadx spawn failed after bounded retries")
-
-    # A successful output is published as one directory rename.  Previous
-    # evidence is never parsed or mixed into a failed/partial attempt.
-    if status == "success" and publish_dir is not None:
-        try:
-            atomic_publish_directory(out_dir, publish_dir)
-            out_dir = publish_dir
-        except OSError as exc:
-            status = "partial"
-            errors.append(f"jadx output publish failed: {exc}")
-
-    # Parse only this attempt's sources; jadx may place them under several roots.
-    sources_candidates: list[Path] = [d for d in (
-        out_dir / "sources",
-        out_dir / "res",
-        out_dir / "resources",
-        out_dir,
-    ) if d.is_dir()]
-    findings, errors_extra, classes_count = _parse_jadx_sources(sources_candidates)
-    errors.extend(errors_extra)
-    if errors_extra and status == "success":
-        status = "partial"
-
-    # Manifest for component_surface — try several locations in order, then fall
-    # back to the manifest we pre-extracted from the zip (when JADX extract/parse
-    # itself failed on malformed DEX).
-    manifest_text = ""
-    manifest_candidates = [
-        out_dir / "AndroidManifest.xml",
-        out_dir / "resources" / "AndroidManifest.xml",
-        out_dir / "res" / "AndroidManifest.xml",
-    ]
-    for cand in manifest_candidates:
-        if cand.is_file():
-            try:
-                manifest_text = cand.read_text(errors="ignore")
-                break
-            except OSError:
-                continue
-    if not manifest_text and pre_extracted_manifest:
-        manifest_text = _decode_manifest_bytes(pre_extracted_manifest)
-        if not manifest_text:
-            errors.append(
-                "manifest fallback: binary AndroidManifest.xml could not be decoded"
-            )
-    if manifest_text:
-        try:
-            exported_components, permissions = _parse_manifest(manifest_text)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"manifest parse failed: {exc}")
-
-    note = f"{classes_count} classes decompiled" if classes_count else "no classes decompiled"
-    if status == "partial":
-        note = note + f" (partial; {len(errors)} errors)"
-    attempt_log = (
-        persist_bounded_log(
-            log_path,
-            publish_dir.parent / f"{publish_dir.name}.ANGERONA_JADX_ATTEMPTS.log",
+        decoded = JadxResult(
+            status=status,
+            apk_path=str(apk_path),
+            classes_count=classes_count,
+            user_classes_count=user_classes_count,
+            findings=findings,
+            exported_components=exported_components,
+            permissions_requested=permissions,
+            jadx_binary=str(cli),
+            exit_code=exit_code,
+            note=note,
+            errors=errors,
+            attempt_log=attempt_log,
+            output_dir=published_path,
+            source_index=source_index,
         )
-        if publish_dir is not None else {}
-    )
-    decoded = JadxResult(
-        status=status,
-        apk_path=str(apk_path),
-        classes_count=classes_count,
-        findings=findings,
-        exported_components=exported_components,
-        permissions_requested=permissions,
-        jadx_binary=str(cli),
-        exit_code=exit_code,
-        note=note,
-        errors=errors,
-        attempt_log=attempt_log,
-    )
-    log_path.unlink(missing_ok=True)
-    if publish_dir is not None and out_dir != publish_dir:
-        shutil.rmtree(out_dir, ignore_errors=True)
-    return decoded
+        return decoded
+    finally:
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        if tmp is not None:
+            try:
+                tmp.cleanup()
+            except OSError:
+                pass
+        elif publish_dir is not None and out_dir != publish_dir:
+            shutil.rmtree(out_dir, ignore_errors=True)

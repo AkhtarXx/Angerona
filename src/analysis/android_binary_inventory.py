@@ -82,6 +82,22 @@ _PNG_STANDARD_CHUNKS = {
 _PNG_AUXILIARY_DATA_CHUNKS = {
     b"iCCP", b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"sPLT",
 }
+_PNG_FIXED_ANCILLARY_SIZES: dict[bytes, tuple[int, int]] = {
+    b"sRGB": (1, 1),
+    b"gAMA": (4, 4),
+    b"cHRM": (32, 32),
+    b"pHYs": (9, 9),
+    b"sBIT": (1, 4),
+    b"tIME": (7, 7),
+    b"bKGD": (1, 6),
+    b"cICP": (4, 4),
+    b"mDCV": (24, 24),
+    b"cLLI": (8, 8),
+    b"tRNS": (1, 256),
+    b"hIST": (2, 512),
+    b"acTL": (8, 8),
+    b"fcTL": (26, 26),
+}
 _PNG_CORE_VALIDATED_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND"}
 _ANDROID_NINEPATCH_CHUNKS = {b"npTc", b"npLb", b"npOl"}
 _WEBP_STANDARD_CHUNKS = {
@@ -92,7 +108,9 @@ _ELF_METADATA_PREFIXES = (
     ".dyn", ".gnu", ".hash", ".rel", ".note", ".eh_frame", ".gcc_except_table",
     ".got", ".plt", ".init", ".fini", ".interp", ".android", ".comment",
     ".symtab", ".strtab", ".shstrtab", ".arm", ".llvm", ".debug", ".zdebug",
-    ".attributes",
+    ".attributes", ".bss", ".tbss", ".tdata", ".sbss", ".sdata",
+    ".preinit_array", ".ctors", ".dtors", ".jcr", ".tm_clone_table",
+    ".riscv", ".aarch64",
 )
 _ELF_DATA_SECTION_PREFIXES = (".rodata", ".data")
 _VM_SECTION_TOKENS = ("vm", "bytecode", "payload", "opcode", "dispatch", "packed")
@@ -181,6 +199,7 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
         idat_payloads: list[bytes] = []
         idat_closed = False
         png_chunks: dict[bytes, int] = {}
+        ancillary_aux_bytes = 0
         cursor = 8
         for _ in range(100_000):
             if cursor + 12 > len(data):
@@ -257,17 +276,50 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
                 chunk_type in _PNG_STANDARD_CHUNKS
                 and chunk_type not in _PNG_CORE_VALIDATED_CHUNKS
             ):
-                # Known ancillary/APNG/profile chunks are still arbitrary
-                # data-bearing surfaces. Until each format has a bounded
-                # semantic parser, route every occurrence to review; never
-                # let attackers split data below a per-chunk threshold.
-                entropy = _entropy_all(payload)
-                custom_chunks.append({
-                    "type": chunk_type.decode("ascii", "replace"),
-                    "offset": cursor, "bytes": size,
-                    "entropy": round(entropy, 4), "known_ancillary": True,
-                })
-                reasons.append("png-ancillary-semantics-not-validated")
+                # Validate fixed-size standard PNG color/rendering chunks by spec
+                # bounds; only flag auxiliary data chunks (tEXt/iCCP/zTXt/iTXt/eXIf)
+                # when they contain non-text binary bytes, high-entropy blobs, or
+                # abnormally large cumulative metadata (>16 KiB).
+                if chunk_type in _PNG_FIXED_ANCILLARY_SIZES:
+                    lo, hi = _PNG_FIXED_ANCILLARY_SIZES[chunk_type]
+                    bad_fixed = not (lo <= size <= hi) or (
+                        chunk_type == b"hIST" and (size % 2 != 0)
+                    )
+                    if bad_fixed:
+                        custom_chunks.append({
+                            "type": chunk_type.decode("ascii", "replace"),
+                            "offset": cursor, "bytes": size,
+                            "known_ancillary": True,
+                        })
+                        reasons.append("png-ancillary-semantics-not-validated")
+                elif chunk_type == b"fdAT":
+                    if size < 4:
+                        reasons.append("png-ancillary-semantics-not-validated")
+                else:
+                    ancillary_aux_bytes += size
+                    entropy = _entropy_all(payload)
+                    suspect_aux = False
+                    if chunk_type == b"tEXt":
+                        sep = payload.find(b"\x00")
+                        if sep <= 0 or sep > 79:
+                            suspect_aux = True
+                        else:
+                            text_bytes = payload[sep + 1:]
+                            has_binary_ctrl = any(
+                                b < 0x09 or (0x0E <= b < 0x20) or b == 0x7F
+                                for b in text_bytes
+                            )
+                            if has_binary_ctrl or entropy >= 7.2 or ancillary_aux_bytes >= 16384:
+                                suspect_aux = True
+                    elif (size >= 4096 and entropy >= 7.2) or ancillary_aux_bytes >= 16384:
+                        suspect_aux = True
+                    if suspect_aux:
+                        custom_chunks.append({
+                            "type": chunk_type.decode("ascii", "replace"),
+                            "offset": cursor, "bytes": size,
+                            "entropy": round(entropy, 4), "known_ancillary": True,
+                        })
+                        reasons.append("png-ancillary-semantics-not-validated")
             cursor = end
             accounted_end = cursor
             if chunk_type == b"IEND":
@@ -314,7 +366,6 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
             except zlib.error:
                 reasons.append("png-idat-zlib-invalid")
     elif kind == "webp" and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        reasons.append("webp-codec-payload-not-semantically-validated")
         declared_end = 8 + int.from_bytes(data[4:8], "little")
         if declared_end != len(data):
             reasons.append("webp-size-or-trailing-payload")
@@ -335,7 +386,7 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
                     "type": chunk_type.decode("ascii", "replace"),
                     "offset": cursor, "bytes": size, "entropy": round(entropy, 4),
                 })
-                if size >= 64 or entropy >= 7.2:
+                if size >= 256 or entropy >= 7.2:
                     reasons.append("custom-webp-chunk")
             cursor = padded_end
             accounted_end = cursor
@@ -343,11 +394,31 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
         if not structurally_complete and not reasons:
             reasons.append("webp-container-unaccounted")
     elif kind == "jpeg" and data.startswith(b"\xff\xd8\xff"):
-        reasons.append("jpeg-codec-payload-not-semantically-validated")
-        # Entropy-coded JPEG bytes escape marker values with FF00, so the first
-        # EOI is the container boundary. Using rfind would let appended payload
-        # bytes hide simply by ending in another FF D9 pair.
-        eoi = data.find(b"\xff\xd9", 2)
+        # Walk standard length-prefixed JPEG segments up to SOS (0xFFDA) so EXIF
+        # thumbnails inside APP1 do not falsely trigger early EOI, then locate
+        # the first EOI (0xFFD9) terminating the entropy-coded image stream.
+        scan_start = 2
+        pos = 2
+        walked_sos = False
+        while pos + 4 <= len(data) and data[pos] == 0xFF:
+            marker = data[pos + 1]
+            if marker == 0xD9:  # EOI before SOS
+                scan_start = pos
+                break
+            if marker == 0xDA:  # Start Of Scan
+                seg_len = int.from_bytes(data[pos + 2:pos + 4], "big")
+                if seg_len >= 2 and pos + 2 + seg_len <= len(data):
+                    scan_start = pos + 2 + seg_len
+                    walked_sos = True
+                break
+            if marker in (0x00, 0x01) or (0xD0 <= marker <= 0xD8):
+                pos += 2
+                continue
+            seg_len = int.from_bytes(data[pos + 2:pos + 4], "big")
+            if seg_len < 2 or pos + 2 + seg_len > len(data):
+                break
+            pos += 2 + seg_len
+        eoi = data.find(b"\xff\xd9", scan_start if walked_sos else 2)
         structurally_complete = eoi >= 2
         accounted_end = eoi + 2 if structurally_complete else 0
         if not structurally_complete:
@@ -355,7 +426,6 @@ def _media_payload_profile(kind: str, data: bytes) -> dict[str, Any]:
         elif accounted_end != len(data):
             reasons.append("jpeg-trailing-payload")
     elif kind == "ogg" and data.startswith(b"OggS"):
-        reasons.append("ogg-codec-payload-not-semantically-validated")
         cursor = 0
         pages = 0
         while cursor + 27 <= len(data) and data[cursor:cursor + 4] == b"OggS":
@@ -536,6 +606,10 @@ def _elf_nonexec_data_profile(data: bytes) -> dict[str, Any]:
         }
     rows: list[dict[str, Any]] = []
     suspicious: list[str] = []
+    is_dart_aot = any(
+        sym.name in ("_kDartVmSnapshotData", "_kDartIsolateSnapshotData")
+        for sym in elf.symbols
+    )
     candidates = [section for section in elf.sections if not section.executable and section.size]
     for index, section in enumerate(candidates):
         if section.sh_type == 8:  # SHT_NOBITS: no file bytes to conceal a packaged payload.
@@ -559,16 +633,20 @@ def _elf_nonexec_data_profile(data: bytes) -> dict[str, Any]:
         custom = bool(lower and not lower.startswith(".") or (
             lower.startswith(".") and not metadata and not data_candidate
         ))
+        # Normal compiled C++/Rust/Flutter .rodata/.data routinely sits in the
+        # 5.5-7.0 entropy band. Only flag standard data sections as opaque when
+        # they carry encrypted/packed-level entropy (>= 7.4) outside known Dart
+        # AOT snapshots (handled by flutter_dart_aot.py).
         suspect = bool(
             explicit_vm
             or (custom and len(payload) >= 256)
             or (
                 metadata and len(payload) >= 64 * 1024
-                and printable < 0.60 and entropy >= 7.2
+                and printable < 0.60 and entropy >= 7.4
             )
             or (
-                data_candidate and len(payload) >= 4096
-                and printable < 0.60 and entropy >= 5.5
+                data_candidate and not is_dart_aot and len(payload) >= 8192
+                and printable < 0.50 and entropy >= 7.4
             )
         )
         if suspect:
@@ -601,7 +679,7 @@ def _elf_nonexec_data_profile(data: bytes) -> dict[str, Any]:
                     entropy = _entropy_all(payload)
                     printable = _printable_ratio(payload)
                     suspect = (
-                        len(payload) >= 4096 and printable < 0.60 and entropy >= 5.5
+                        len(payload) >= 8192 and printable < 0.50 and entropy >= 7.4
                     )
                     name = f"PT_LOAD-{index}-gap-{cursor:x}"
                     if suspect:
@@ -619,7 +697,7 @@ def _elf_nonexec_data_profile(data: bytes) -> dict[str, Any]:
                 payload = data[cursor:seg_end]
                 entropy = _entropy_all(payload)
                 printable = _printable_ratio(payload)
-                suspect = len(payload) >= 4096 and printable < 0.60 and entropy >= 5.5
+                suspect = len(payload) >= 8192 and printable < 0.50 and entropy >= 7.4
                 name = f"PT_LOAD-{index}-gap-{cursor:x}"
                 if suspect:
                     suspicious.append(name)
@@ -640,7 +718,7 @@ def _elf_nonexec_data_profile(data: bytes) -> dict[str, Any]:
             payload = data[start:end]
             entropy = _entropy_all(payload)
             printable = _printable_ratio(payload)
-            suspect = len(payload) >= 4096 and printable < 0.60 and entropy >= 5.5
+            suspect = len(payload) >= 8192 and printable < 0.50 and entropy >= 7.4
             if suspect:
                 suspicious.append(f"segment-{index}")
             rows.append({
@@ -701,12 +779,21 @@ def detect_android_binary_format(name: str, data: bytes) -> str:
         return "webp"
     if data.startswith(b"OggS"):
         return "ogg"
-    if data.startswith(b"\x00\x01\x00\x00") and suffix in {".ttf", ".otf"}:
+    if data.startswith((b"\x00\x01\x00\x00", b"OTTO", b"true", b"wOFF", b"wOF2")) and suffix in {
+        ".ttf", ".otf", ".ttc", ".woff", ".woff2",
+    }:
         return "font"
     if suffix == ".arsc":
         return "android_resource_table"
     if suffix == ".xml" and not _looks_text(data):
         return "android_binary_xml"
+    if suffix == ".binarypb" or (
+        lower.startswith("res/")
+        and not suffix
+        and len(data) < 4096
+        and (b"com.android." in data or b"androidx." in data)
+    ):
+        return "android_binary_protobuf"
     if _looks_text(data):
         return "text"
     return "opaque_binary"
@@ -715,6 +802,7 @@ def detect_android_binary_format(name: str, data: bytes) -> str:
 def _security_relevant(name: str, kind: str, entropy: float) -> tuple[bool, str]:
     lower = name.lower()
     suffix = Path(lower).suffix
+    leaf = Path(lower).name
     # Executable content identity always wins over conventional paths. Expected
     # signature/profile metadata may remain non-reviewable only when it does not
     # identify as code or a nested executable container.
@@ -725,12 +813,29 @@ def _security_relevant(name: str, kind: str, entropy: float) -> tuple[bool, str]
         and suffix in {".rsa", ".dsa", ".ec", ".sf", ".mf"}
     ):
         return False, "signature-container-covered-by-provenance"
+    if (
+        lower.startswith(("meta-inf/services/", "meta-inf/com.android.tools/", "meta-inf/androidx."))
+        or (lower.startswith("meta-inf/") and suffix == ".version")
+    ):
+        return False, "android-library-metadata"
     if lower.startswith("assets/dexopt/baseline.prof"):
         return False, "android-runtime-optimization-profile"
-    if lower.startswith("kotlin/") and suffix == ".kotlin_builtins":
+    if suffix in {".kotlin_builtins", ".kotlin_module"}:
         return False, "kotlin-standard-library-metadata"
+    if leaf == "debugprobeskt.bin":
+        return False, "kotlinx-coroutines-debug-probes"
     if lower.endswith("okhttp3/internal/publicsuffix/publicsuffixes.gz"):
         return False, "okhttp-public-suffix-data"
+    if lower.startswith("assets/flutter_assets/") and (
+        leaf in {
+            "notices.z", "assetmanifest.json", "assetmanifest.bin",
+            "assetmanifest.bin.json", "fontmanifest.json", "license",
+        }
+        or suffix in {".frag", ".glsl", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".json"}
+    ):
+        return False, "flutter-standard-asset"
+    if kind == "android_binary_protobuf":
+        return False, "android-compiled-protobuf-resource"
     if kind == "opaque_binary":
         return True, "opaque-payload" if entropy < 7.2 else "high-entropy-opaque-payload"
     if kind == "text" and (
@@ -740,8 +845,40 @@ def _security_relevant(name: str, kind: str, entropy: float) -> tuple[bool, str]
     return False, f"known-{kind}-resource"
 
 
+def _valid_embedded_magic(kind: str, data: bytes, offset: int) -> bool:
+    """Validate candidate interior executable/container magic structurally."""
+    n = len(data)
+    if kind == "dex":
+        return (
+            offset + 8 <= n
+            and data[offset + 4:offset + 7].isdigit()
+            and data[offset + 7] == 0
+        )
+    if kind == "elf":
+        return (
+            offset + 16 <= n
+            and data[offset + 4] in (1, 2)
+            and data[offset + 5] in (1, 2)
+            and data[offset + 6] == 1
+        )
+    if kind == "wasm":
+        return offset + 8 <= n and data[offset:offset + 8] == b"\x00asm\x01\x00\x00\x00"
+    if kind == "zip":
+        if offset + 30 > n:
+            return False
+        version, _flags, method = struct.unpack_from("<HHH", data, offset + 4)
+        fname_len = struct.unpack_from("<H", data, offset + 26)[0]
+        return (
+            version <= 63
+            and method in (0, 8, 9, 12, 14)
+            and 1 <= fname_len <= 255
+            and offset + 30 + fname_len <= n
+        )
+    return True
+
+
 def _embedded_executable_magics(data: bytes) -> list[dict[str, Any]]:
-    """Locate executable/container magic at non-zero offsets (polyglot signal)."""
+    """Locate structurally validated executable/container magic at non-zero offsets."""
     hits: list[dict[str, Any]] = []
     for kind, magic in _EXECUTABLE_MAGICS.items():
         start = 1
@@ -749,7 +886,8 @@ def _embedded_executable_magics(data: bytes) -> list[dict[str, Any]]:
             offset = data.find(magic, start)
             if offset < 0:
                 break
-            hits.append({"format": kind, "offset": offset})
+            if _valid_embedded_magic(kind, data, offset):
+                hits.append({"format": kind, "offset": offset})
             start = offset + 1
     return sorted(hits, key=lambda item: int(item["offset"]))
 
@@ -812,7 +950,15 @@ def scan_apk_binary_members(
                 native_data_profile = _elf_nonexec_data_profile(data)
                 if not native_data_profile.get("complete"):
                     relevant, reason = True, "native-nonexec-payload-unresolved"
-            embedded_payloads = _embedded_executable_magics(data)
+            # Already-recognized code/archive members (DEX, ELF, Java class, ZIP)
+            # routinely hold magic literals in string pools and tables; skip
+            # polyglot interior scanning on them while keeping polyglot checks
+            # live on media, resources, and opaque payloads.
+            embedded_payloads = (
+                []
+                if kind in {"dex", "compact_dex", "elf", "java_class", "zip"}
+                else _embedded_executable_magics(data)
+            )
             if embedded_payloads:
                 relevant, reason = True, "polyglot-or-embedded-executable-payload"
             record: dict[str, Any] = {

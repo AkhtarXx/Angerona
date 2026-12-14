@@ -28,13 +28,17 @@ Never emits "SAFE" — that word is the root cause of blind-trust AI failures.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 TRUST_TAG = "untrusted_child"
 
@@ -250,6 +254,307 @@ def _dex_semantic_coverage(mdex, jadx_coverage: dict) -> dict:
 
 
 _DETERMINISTIC_CHECKPOINT_NAME = "android-audit.checkpoint.json"
+_STANDARD_APK_DEX_RE = re.compile(r"^classes(\d*)\.dex$")
+_ABI_PREFERENCE: tuple[str, ...] = ("arm64-v8a", "x86_64", "armeabi-v7a", "x86")
+_THIRD_PARTY_NATIVE_PREFIXES: tuple[str, ...] = (
+    "libflutter.so",
+    "libandroidx.",
+    "libdatastore_shared_counter.so",
+    "libgdx.so",
+    "libc++_shared.so",
+    "libskia.so",
+    "libhermes.so",
+    "libjsc.so",
+    "libfbjni.so",
+    "libreactnativejni.so",
+    "libyoga.so",
+    "libfolly_",
+    "libcronet",
+    "libpdfium",
+    "libmonochrome",
+    "libwebviewchromium",
+)
+_ELF_ARCH_LABELS: dict[int, str] = {
+    3: "x86",
+    40: "arm",
+    62: "x86_64",
+    183: "aarch64",
+    243: "riscv64",
+}
+
+
+def _apk_dex_to_smali_dir(member_name: str) -> str:
+    """Map top-level APK DEX name (classes.dex, classes2.dex) to apktool smali dir."""
+    m = _STANDARD_APK_DEX_RE.match(member_name or "")
+    if not m:
+        return ""
+    suffix = m.group(1)
+    return "smali" if not suffix else f"smali_classes{suffix}"
+
+
+def _native_abi_rank(member_name: str) -> tuple[int, str]:
+    parts = member_name.split("/")
+    abi = parts[1] if len(parts) >= 3 else ""
+    try:
+        rank = _ABI_PREFERENCE.index(abi)
+    except ValueError:
+        rank = len(_ABI_PREFERENCE)
+    return (rank, member_name)
+
+
+def _is_third_party_native(basename: str) -> bool:
+    low = basename.lower()
+    return any(low == pref or low.startswith(pref) for pref in _THIRD_PARTY_NATIVE_PREFIXES)
+
+
+def _classify_native_member(member: str, path: str, data: bytes) -> dict[str, Any]:
+    """Fast pure-Python ELF/language/JNI triage for one APK native library."""
+    from src.analysis.jni_registration_resolver import resolve_jni_registration
+    from src.analysis.native_elf import parse_elf
+
+    parts = member.split("/")
+    abi = parts[1] if len(parts) >= 3 else "unknown"
+    basename = Path(member).name
+    elf = parse_elf(data)
+    reg = resolve_jni_registration(data)
+    sym_names = {s.name for s in elf.symbols} if elf is not None else set()
+    is_dart_aot = bool(
+        {"_kDartVmSnapshotData", "_kDartIsolateSnapshotData", "_kDartIsolateSnapshotInstructions"}
+        & sym_names
+    ) or b"_kDartIsolateSnapshotData" in data
+    if is_dart_aot:
+        language = "dart"
+        ownership_tier = "dart_aot"
+    elif b"rustc/" in data or b"rust_panic" in data or b"core::panicking" in data:
+        language = "rust"
+        ownership_tier = "third_party_framework" if _is_third_party_native(basename) else "app_owned_native"
+    elif any(s.startswith("_Z") for s in sym_names):
+        language = "cpp"
+        ownership_tier = "third_party_framework" if _is_third_party_native(basename) else "app_owned_native"
+    else:
+        language = "c"
+        ownership_tier = "third_party_framework" if _is_third_party_native(basename) else "app_owned_native"
+    return {
+        "member": member,
+        "abi": abi,
+        "basename": basename,
+        "exported_path": path,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "arch": _ELF_ARCH_LABELS.get(elf.machine, f"machine-{elf.machine}") if elf else "unknown",
+        "bits": (64 if elf.is64 else 32) if elf else 0,
+        "language": language,
+        "ownership_tier": ownership_tier,
+        "jni_status": reg.status,
+        "jni_onload_present": reg.jni_onload_present,
+        "registernatives_imported": reg.registernatives_imported,
+        "statically_named": list(reg.statically_named),
+        "dynamically_registered": [
+            {"name": d.java_name, "signature": d.signature, "address": hex(d.fn_addr)}
+            for d in reg.dynamically_registered
+        ],
+        "stack_registration_hints": list(reg.stack_registration_hints),
+        "jni_note": reg.note,
+    }
+
+
+def _run_lightweight_native_triage(
+    native_members: list[dict[str, Any]],
+    *,
+    allow_ghidra: bool,
+    export_native_dir: Path | None,
+    timeout_per_step: int,
+    deadline_monotonic: float | None,
+) -> dict[str, Any]:
+    """Inventory native .so libraries and optionally run selective Ghidra JNI triage."""
+    import time
+
+    all_records: list[dict[str, Any]] = []
+    for item in native_members:
+        exported = str(item.get("exported_path") or "")
+        member = str(item.get("member") or "")
+        if not exported or not Path(exported).is_file():
+            continue
+        try:
+            data = Path(exported).read_bytes()
+        except OSError:
+            continue
+        all_records.append(_classify_native_member(member, exported, data))
+
+    # Deduplicate by library basename preferring arm64-v8a -> x86_64 -> armeabi-v7a -> x86.
+    by_basename: dict[str, list[dict[str, Any]]] = {}
+    for rec in all_records:
+        by_basename.setdefault(rec["basename"], []).append(rec)
+    primary_records: list[dict[str, Any]] = []
+    for _basename, group in sorted(by_basename.items()):
+        group.sort(key=lambda r: _native_abi_rank(r["member"]))
+        primary_records.append(group[0])
+
+    decompiled_files: list[str] = []
+    ghidra_attempted = 0
+    ghidra_errors: list[str] = []
+
+    if allow_ghidra:
+        engine = None
+        try:
+            from src.engines.ghidra import GhidraEngine
+
+            candidate_engine = GhidraEngine()
+            if candidate_engine.status().get("ready"):
+                engine = candidate_engine
+        except Exception as exc:  # noqa: BLE001
+            ghidra_errors.append(f"ghidra unavailable: {type(exc).__name__}: {exc}")
+
+        if engine is not None:
+            analyze_params = inspect.signature(engine.analyze).parameters
+            for rec in primary_records:
+                if rec["ownership_tier"] != "app_owned_native":
+                    continue
+                if rec["bytes"] > 2 * 1024 * 1024:
+                    continue
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    break
+                target_funcs: list[str] = []
+                if rec["jni_onload_present"]:
+                    target_funcs.append("JNI_OnLoad")
+                target_funcs.extend(rec["statically_named"][:16])
+                for dyn in rec["dynamically_registered"][:16]:
+                    target_funcs.append(str(dyn["address"]))
+                kwargs: dict[str, Any] = {
+                    "decompile": True,
+                    "max_functions": 25,
+                    "timeout": min(timeout_per_step, 120),
+                }
+                if target_funcs and "target_functions" in analyze_params:
+                    kwargs["target_functions"] = target_funcs
+                ghidra_attempted += 1
+                try:
+                    analysis = engine.analyze(rec["exported_path"], **kwargs)
+                    funcs = [
+                        f for f in (analysis.get("functions") or [])
+                        if isinstance(f, dict) and f.get("decompiled")
+                    ]
+                    rec["ghidra_decompiled_count"] = len(funcs)
+                    if funcs and export_native_dir is not None:
+                        lib_dir = export_native_dir / Path(rec["basename"]).stem
+                        lib_dir.mkdir(parents=True, exist_ok=True)
+                        saved: list[str] = []
+                        all_c_chunks: list[str] = []
+                        for fn in funcs:
+                            fname = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(fn.get("name") or "fn"))[:100]
+                            entry = str(fn.get("entry") or "").replace("0x", "")
+                            c_path = lib_dir / f"{fname}_{entry}.c"
+                            code = str(fn.get("decompiled") or "")
+                            header = f"// {fn.get('name')} @ {fn.get('entry')}\n"
+                            c_path.write_text(header + code + "\n", encoding="utf-8")
+                            saved.append(str(c_path))
+                            all_c_chunks.append(header + code + "\n")
+                        combined = lib_dir / "all_decompiled.c"
+                        combined.write_text("\n".join(all_c_chunks), encoding="utf-8")
+                        saved.append(str(combined))
+                        rec["decompiled_files"] = saved
+                        decompiled_files.extend(saved)
+                except Exception as exc:  # noqa: BLE001
+                    ghidra_errors.append(f"{rec['basename']}: {type(exc).__name__}: {exc}")
+                    rec["ghidra_error"] = f"{type(exc).__name__}: {exc}"
+
+    return {
+        "complete": True,
+        "status": "triage_complete" if not ghidra_errors else "triage_partial",
+        "triage_mode": "lightweight_jni_triage",
+        "native_count": len(all_records),
+        "unique_library_count": len(primary_records),
+        "records": all_records,
+        "primary_libraries": primary_records,
+        "ghidra_attempted": ghidra_attempted,
+        "decompiled_files": decompiled_files,
+        "ghidra_errors": ghidra_errors,
+    }
+
+
+def _write_export_summary_markdown(
+    export_root: Path,
+    report: "AuditReport",
+) -> Path:
+    """Write an analyst-friendly SUMMARY.md inside ``export_source_dir``."""
+    lines: list[str] = ["# Android Audit Clean-Source Summary", ""]
+    lines.append(f"- **APK:** `{Path(report.apk_path).name}`")
+    pkg = report.metadata.get("package_name") or "<unknown>"
+    lines.append(f"- **Package:** `{pkg}`")
+    lines.append(f"- **Status:** `{report.status}`")
+    lines.append(f"- **Provenance:** `{report.provenance_verdict or 'unknown'}`")
+    certs = report.metadata.get("signing_certs") or []
+    if certs:
+        lines.append(f"- **Signing Cert SHA-256:** `{certs[0].get('sha256', '')}`")
+    dex_inv = report.metadata.get("dex_inventory") or {}
+    if dex_inv:
+        lines.append(f"- **DEX Files:** {dex_inv.get('dex_count', 0)}")
+    jadx_cov = report.metadata.get("jadx_coverage") or {}
+    if jadx_cov:
+        lines.append(
+            f"- **Decompiled Java:** {jadx_cov.get('classes_decompiled', 0)} total "
+            f"({jadx_cov.get('user_classes_count', 0)} user-app candidate(s))"
+        )
+    lines.append("")
+
+    flutter = report.metadata.get("flutter_dart_aot") or {}
+    if flutter.get("is_flutter"):
+        lines.append("## Flutter / Dart AOT Runtime")
+        lines.append(f"- **Mode:** `{flutter.get('mode', '')}` (`{flutter.get('primary_abi', '')}`)")
+        if flutter.get("snapshot_version_hash"):
+            lines.append(f"- **Dart Snapshot Hash:** `{flutter['snapshot_version_hash']}`")
+        user_uris = flutter.get("user_package_uris") or []
+        if user_uris:
+            lines.append("- **User Dart Files:**")
+            for uri in user_uris[:30]:
+                lines.append(f"  - `{uri}`")
+        sym_hints = flutter.get("user_symbol_hints") or []
+        if sym_hints:
+            lines.append(
+                "- **Top Symbol Hints:** " + ", ".join(f"`{s}`" for s in sym_hints[:20])
+            )
+        lines.append("")
+
+    top_user_files = (
+        jadx_cov.get("source_index", {}).get("top_user_files", [])
+        if isinstance(jadx_cov.get("source_index"), dict)
+        else []
+    )
+    if top_user_files:
+        lines.append("## Ranked User Application Java Sources (`java/sources/`)")
+        for rel in top_user_files[:40]:
+            lines.append(f"- `{rel}`")
+        lines.append("")
+
+    native_summary = report.metadata.get("native_jni_summary") or []
+    if native_summary:
+        lines.append("## Native Libraries & JNI Bridge Summary")
+        for lib in native_summary:
+            lines.append(
+                f"- **`{lib.get('member')}`** (`{lib.get('arch')}`, `{lib.get('language')}`, "
+                f"`{lib.get('ownership_tier')}`, {lib.get('bytes', 0)} B): "
+                f"static `Java_*`={len(lib.get('statically_named') or [])}, "
+                f"dynamic `RegisterNatives`={len(lib.get('dynamically_registered') or [])}, "
+                f"JNI_OnLoad={bool(lib.get('jni_onload_present'))}"
+            )
+            for sym in (lib.get("statically_named") or [])[:10]:
+                lines.append(f"  - static: `{sym}`")
+            for dyn in (lib.get("dynamically_registered") or [])[:10]:
+                lines.append(
+                    f"  - dynamic: `{dyn.get('name')}{dyn.get('signature')}` -> `{dyn.get('address')}`"
+                )
+            for hint in (lib.get("stack_registration_hints") or [])[:10]:
+                lines.append(
+                    f"  - stack-JNI hint: `{hint.get('java_name')}{hint.get('signature')}` "
+                    f"(class `{hint.get('class_hint')}`)"
+                )
+            for cfile in (lib.get("decompiled_files") or [])[:10]:
+                lines.append(f"  - decompiled: `{cfile}`")
+        lines.append("")
+
+    summary_path = export_root / "SUMMARY.md"
+    summary_path.write_text("\n".join(lines), encoding="utf-8")
+    return summary_path
 
 
 def _write_deterministic_checkpoint(
@@ -312,6 +617,11 @@ def run_android_audit(
     native_ownership_manifest: str | Path | None = None,
     native_universe: str | Path | None = None,
     native_lane_epoch_id: str = "",
+    export_source_dir: str | Path | None = None,
+    allow_ghidra_native_triage: bool = False,
+    strict_dex_roundtrip: bool = False,
+    allow_native_triage: bool = False,
+    dex_semantic_roundtrip: bool = False,
 ) -> AuditReport:
     """Run the professional-ordered audit sequence on one APK."""
     import time
@@ -375,6 +685,8 @@ def run_android_audit(
         "mode": "durable" if audit_input_snapshot_dir is not None else "ephemeral",
     }
     report.steps_executed.append("artifact-snapshot")
+    effective_allow_native_triage = bool(allow_ghidra_native_triage or allow_native_triage)
+    effective_strict_dex_roundtrip = bool(strict_dex_roundtrip or dex_semantic_roundtrip)
     persistent_artifacts = (
         Path(artifact_output_dir).expanduser().resolve()
         if artifact_output_dir is not None else None
@@ -382,6 +694,13 @@ def run_android_audit(
     if persistent_artifacts is not None:
         persistent_artifacts.mkdir(parents=True, exist_ok=True)
         report.metadata["artifact_workspace"] = str(persistent_artifacts)
+    source_export_root = (
+        Path(export_source_dir).expanduser().resolve()
+        if export_source_dir is not None else None
+    )
+    if source_export_root is not None:
+        source_export_root.mkdir(parents=True, exist_ok=True)
+        report.metadata["export_source_dir"] = str(source_export_root)
     stages: dict[str, dict] = {}
 
     def checkpoint(stage: str, output: str | Path | None = None) -> None:
@@ -420,6 +739,58 @@ def run_android_audit(
     report.steps_executed.append("artifact-validation")
     package_name = expected_package or ""
 
+    # 0.5) Flutter / Dart AOT runtime fingerprinting (fast pure-Python pass).
+    is_flutter_aot = False
+    flutter_info: dict[str, Any] = {}
+    try:
+        from src.analysis.flutter_dart_aot import inspect_flutter_apk
+
+        flutter_info = inspect_flutter_apk(apk)
+        report.metadata["flutter_dart_aot"] = flutter_info
+        if flutter_info.get("is_flutter"):
+            report.steps_executed.append("flutter_dart_aot")
+            is_flutter_aot = flutter_info.get("mode") == "aot"
+            user_pkgs = flutter_info.get("user_packages") or []
+            user_uris = flutter_info.get("user_package_uris") or []
+            snap_hash = flutter_info.get("snapshot_version_hash") or ""
+            report.findings.append(AuditFinding(
+                module="flutter_dart_aot",
+                kind="flutter-dart-aot-detected",
+                severity="info",
+                verdict=V_CONFIRMED,
+                detail=(
+                    f"Flutter {flutter_info.get('mode', '').upper()} APK detected "
+                    f"(abi={flutter_info.get('primary_abi', '')}, "
+                    f"snapshot_hash={snap_hash or 'n/a'}, "
+                    f"user_packages={user_pkgs}, user_dart_files={len(user_uris)})"
+                ),
+                evidence=", ".join(user_uris[:15]) or str(flutter_info.get("primary_libapp", "")),
+                metadata={
+                    "mode": flutter_info.get("mode", ""),
+                    "primary_abi": flutter_info.get("primary_abi", ""),
+                    "snapshot_version_hash": snap_hash,
+                    "user_packages": user_pkgs,
+                    "user_package_uris": user_uris[:50],
+                    "user_symbol_hints": (flutter_info.get("user_symbol_hints") or [])[:30],
+                    "recommended_blutter_command": flutter_info.get("recommended_blutter_command", ""),
+                },
+            ))
+            if source_export_root is not None:
+                try:
+                    (source_export_root / "FLUTTER_DART_AOT.json").write_text(
+                        json.dumps(flutter_info, indent=2, default=str) + "\n",
+                        encoding="utf-8",
+                    )
+                    if flutter_info.get("summary_markdown"):
+                        (source_export_root / "FLUTTER_SUMMARY.md").write_text(
+                            str(flutter_info["summary_markdown"]),
+                            encoding="utf-8",
+                        )
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        report.steps_skipped.append(f"flutter_dart_aot:{exc}")
+
     # 1) provenance
     try:
         from src.analysis.apksigner_bridge import verify_apk_signature
@@ -429,6 +800,12 @@ def run_android_audit(
         report.provenance_verdict = prov.status
         package_name = prov.package_name or package_name
         report.metadata["package_name"] = package_name
+        report.metadata["signing_certs"] = [vars(c) for c in prov.certs]
+        report.metadata["signing_schemes"] = {
+            "v1": prov.scheme_v1,
+            "v2": prov.scheme_v2,
+            "v3": prov.scheme_v3,
+        }
         report.findings.append(AuditFinding(
             module="apksigner_bridge", kind="origin",
             severity="critical" if prov.status == "mismatch" else (
@@ -522,15 +899,21 @@ def run_android_audit(
         report.metadata["embedded_code_targets"] = list(
             binary_inventory.get("exported_code_targets", [])
         )
-        native_paths = [
-            str(item.get("exported_path"))
+        native_member_rows = [
+            item
             for item in binary_inventory.get("members", [])
             if item.get("format") == "elf" and item.get("exported_path")
         ]
+        native_paths = [str(item.get("exported_path")) for item in native_member_rows]
         native_evidence_root = (
             persistent_artifacts / "native_static_evidence"
             if persistent_artifacts is not None
             else payload_export / "native_static_evidence"
+        )
+        export_native_dir = (
+            source_export_root / "native"
+            if source_export_root is not None
+            else (persistent_artifacts / "native_triage" if persistent_artifacts is not None else None)
         )
 
         def native_progress(event: dict) -> None:
@@ -559,13 +942,8 @@ def run_android_audit(
 
         if not native_paths:
             native_static = {"complete": True, "records": [], "status": "not-applicable"}
-        elif not (native_ownership_manifest and native_universe and native_lane_epoch_id):
-            native_static = {
-                "complete": False, "records": [], "launch_blocked": False,
-                "status": "refusal",
-                "reason": "native lane refused: ownership manifest, target universe and lane epoch are required; static/non-native evidence remains auditable",
-            }
-        else:
+            report.metadata["native_jni_summary"] = []
+        elif native_ownership_manifest and native_universe and native_lane_epoch_id:
             native_static = analyze_native_static_evidence(
                 native_paths,
                 evidence_root=native_evidence_root,
@@ -576,6 +954,70 @@ def run_android_audit(
                 progress_callback=native_progress,
                 deadline_monotonic=pre_ai_deadline,
             )
+            quick_triage = _run_lightweight_native_triage(
+                native_member_rows,
+                allow_ghidra=False,
+                export_native_dir=None,
+                timeout_per_step=timeout_per_step,
+                deadline_monotonic=pre_ai_deadline,
+            )
+            report.metadata["native_jni_summary"] = quick_triage.get("primary_libraries", [])
+        elif effective_allow_native_triage:
+            native_static = _run_lightweight_native_triage(
+                native_member_rows,
+                allow_ghidra=True,
+                export_native_dir=export_native_dir,
+                timeout_per_step=timeout_per_step,
+                deadline_monotonic=pre_ai_deadline,
+            )
+            report.metadata["native_jni_summary"] = native_static.get("primary_libraries", [])
+            for lib in native_static.get("primary_libraries", []):
+                if lib.get("ownership_tier") == "app_owned_native":
+                    report.findings.append(AuditFinding(
+                        module="native_jni_triage",
+                        kind="app-native-jni-library",
+                        severity="info",
+                        verdict=V_LIKELY,
+                        detail=(
+                            f"App-owned native library {lib['member']} "
+                            f"({lib['arch']}, {lib['language']}, {lib['bytes']} B): "
+                            f"Java_*={len(lib['statically_named'])}, "
+                            f"dynamic={len(lib['dynamically_registered'])}, "
+                            f"JNI_OnLoad={lib['jni_onload_present']}"
+                        ),
+                        evidence=", ".join(
+                            (lib["statically_named"][:5])
+                            + [d["name"] for d in lib["dynamically_registered"][:5]]
+                            + [h["java_name"] for h in lib["stack_registration_hints"][:5]]
+                        ) or lib["member"],
+                        metadata={
+                            "member": lib["member"],
+                            "language": lib["language"],
+                            "arch": lib["arch"],
+                            "decompiled_files": lib.get("decompiled_files", []),
+                        },
+                    ))
+        else:
+            quick_triage = _run_lightweight_native_triage(
+                native_member_rows,
+                allow_ghidra=False,
+                export_native_dir=None,
+                timeout_per_step=timeout_per_step,
+                deadline_monotonic=pre_ai_deadline,
+            )
+            report.metadata["native_jni_summary"] = quick_triage.get("primary_libraries", [])
+            native_static = {
+                "complete": False,
+                "records": [],
+                "launch_blocked": False,
+                "status": "refusal",
+                "triage_summary": quick_triage.get("primary_libraries", []),
+                "reason": (
+                    "native enterprise lane not configured (pass --allow-native-triage "
+                    "for selective JNI Ghidra triage, or provide ownership manifest/universe/epoch); "
+                    "static ELF/JNI bridge inventory recorded in metadata.native_jni_summary"
+                ),
+            }
         native_static["ownership_manifest_path"] = str(Path(native_ownership_manifest).absolute()) if native_ownership_manifest else ""
         native_static["native_universe_path"] = str(Path(native_universe).absolute()) if native_universe else ""
         native_static["native_lane_epoch_id"] = native_lane_epoch_id
@@ -764,14 +1206,18 @@ def run_android_audit(
     smali_blob = ""
     static_exported_components: list[dict] = []
     decode_workspace: tempfile.TemporaryDirectory[str] | None = None
+    decoded_root: Path | None = None
     try:
         from src.analysis.apktool_bridge import decode_apk
-        if persistent_artifacts is None:
-            decode_workspace = tempfile.TemporaryDirectory(prefix="angerona-apktool-")
-            decoded_root = Path(decode_workspace.name)
-        else:
+        if persistent_artifacts is not None:
             decoded_root = persistent_artifacts / "apktool"
             decoded_root.mkdir(parents=True, exist_ok=True)
+        elif source_export_root is not None:
+            decoded_root = source_export_root / "apktool"
+            decoded_root.mkdir(parents=True, exist_ok=True)
+        else:
+            decode_workspace = tempfile.TemporaryDirectory(prefix="angerona-apktool-")
+            decoded_root = Path(decode_workspace.name)
         apkt = decode_apk(
             apk,
             timeout=timeout_per_step,
@@ -849,12 +1295,16 @@ def run_android_audit(
     except Exception as exc:  # noqa: BLE001
         report.steps_skipped.append(f"apktool/manifest:{exc}")
 
-    # Lossless per-DEX semantic witness.  Every magic-identified DEX is decoded
-    # independently and its Smali class/method declarations must exactly match
-    # the DEX class-data tables. JADX remains a readable, non-authoritative view.
+    # Lossless per-DEX semantic witness.  By default, reuse the already-decoded
+    # apktool Smali directories for standard APK DEXs (classes.dex, classes2.dex)
+    # to avoid 3x-4x redundant apktool invocations; pass strict_dex_roundtrip=True
+    # for full smali->dex->smali round-trip verification.
     dex_semantic_results: list[dict] = []
     try:
-        from src.analysis.dex_semantic import disassemble_dex
+        from src.analysis.dex_semantic import (
+            disassemble_dex,
+            reconcile_dex_with_smali_dir,
+        )
 
         if persistent_artifacts is not None:
             dex_semantic_root = persistent_artifacts / "dex_semantic"
@@ -907,11 +1357,28 @@ def run_android_audit(
                     "reason": "--no-rules",
                 })
                 continue
-            output_dir = dex_semantic_root / f"dex-{index:04d}-{digest}"
-            semantic = disassemble_dex(
-                candidate, output_dir, timeout=timeout_per_step,
-                deadline_monotonic=pre_ai_deadline,
+            member_name = str(target.get("member", ""))
+            mapped_smali = _apk_dex_to_smali_dir(member_name) if not target.get("runtime") else ""
+            existing_smali_dir = (
+                (decoded_root / mapped_smali)
+                if (decoded_root is not None and mapped_smali)
+                else None
             )
+            if (
+                not effective_strict_dex_roundtrip
+                and existing_smali_dir is not None
+                and existing_smali_dir.is_dir()
+            ):
+                semantic = reconcile_dex_with_smali_dir(candidate, existing_smali_dir)
+            else:
+                output_dir = dex_semantic_root / f"dex-{index:04d}-{digest}"
+                semantic = disassemble_dex(
+                    candidate,
+                    output_dir,
+                    timeout=timeout_per_step,
+                    deadline_monotonic=pre_ai_deadline,
+                    verify_roundtrip=effective_strict_dex_roundtrip,
+                )
             result_row = {
                 **target,
                 "path": str(candidate),
@@ -922,6 +1389,7 @@ def run_android_audit(
             semantic_by_hash[digest] = dict(result_row)
         report.metadata["dex_semantic_coverage"] = {
             "status": "skipped" if not run_rules else "checked",
+            "strict_roundtrip": effective_strict_dex_roundtrip,
             "targets_expected": len(dex_semantic_results),
             "targets_complete": sum(
                 bool(item.get("complete")) for item in dex_semantic_results
@@ -949,17 +1417,26 @@ def run_android_audit(
             "per-DEX semantic coverage producer failed"
         )
 
-    # JADX is a distinct high-level decompiler witness.  Its findings do not
-    # become CONFIRMED merely because another static decoder saw the artifact.
+    # JADX is a distinct high-level decompiler witness. Run ONCE on the whole
+    # APK (whole-APK JADX already decompiles all top-level classes*.dex without
+    # duplicating findings); only add extra targets for non-standard disguised
+    # embedded DEX/class files or runtime-recovered DEXs.
     if run_rules:
         try:
             from src.analysis.jadx_bridge import analyze_apk
-            jadx_targets = [("jadx_bridge", apk)]
+            jadx_targets: list[tuple[str, Path]] = [("jadx_bridge", apk)]
             jadx_classes = 0
+            jadx_user_classes = 0
+            primary_source_index: dict[str, Any] = {}
             jadx_target_results: list[dict] = []
+            seen_jadx_findings: set[tuple[object, ...]] = set()
             for index, target_info in enumerate(
                 report.metadata.get("embedded_code_targets", []), start=1
             ):
+                member_name = str(target_info.get("member", ""))
+                if _STANDARD_APK_DEX_RE.match(member_name):
+                    # Covered by the single whole-APK jadx_bridge pass above.
+                    continue
                 candidate = Path(str(target_info.get("path", "")))
                 if candidate.is_file():
                     target_format = str(target_info.get("format", "code"))
@@ -971,28 +1448,64 @@ def run_android_audit(
                 if candidate.is_file():
                     jadx_targets.append(("jadx_bridge(runtime-dex)", candidate))
             for module_name, target in jadx_targets:
-                jadx_output = None
+                jadx_output: Path | None = None
                 if persistent_artifacts is not None:
                     safe_name = module_name.replace("(", "-").replace(")", "")
                     jadx_output = persistent_artifacts / safe_name
+                elif source_export_root is not None:
+                    if module_name == "jadx_bridge":
+                        jadx_output = source_export_root / "java"
+                    else:
+                        safe_name = module_name.replace("(", "-").replace(")", "")
+                        jadx_output = source_export_root / safe_name
+                step_timeout = min(timeout_per_step, 45) if is_flutter_aot else timeout_per_step
                 jadx = analyze_apk(
                     target,
-                    timeout=timeout_per_step,
+                    timeout=step_timeout,
                     keep_output=jadx_output,
                     deadline_monotonic=pre_ai_deadline,
+                    package_name=package_name,
                 )
+                # When both persistent_artifacts and export_source_dir are set,
+                # mirror the primary JADX tree cleanly into export_source_dir/java.
+                if (
+                    module_name == "jadx_bridge"
+                    and source_export_root is not None
+                    and persistent_artifacts is not None
+                    and jadx.output_dir
+                    and Path(jadx.output_dir).is_dir()
+                ):
+                    mirror_dest = source_export_root / "java"
+                    if Path(jadx.output_dir).resolve() != mirror_dest.resolve():
+                        if mirror_dest.exists():
+                            shutil.rmtree(mirror_dest, ignore_errors=True)
+                        shutil.copytree(jadx.output_dir, mirror_dest)
+                if module_name == "jadx_bridge" and jadx.source_index:
+                    primary_source_index = dict(jadx.source_index)
                 jadx_target_results.append({
                     "module": module_name,
                     "target": str(Path(target).resolve()),
                     "status": jadx.status,
                     "classes_decompiled": jadx.classes_count,
-                    "output": str(jadx_output.resolve()) if jadx_output is not None else "",
+                    "user_classes_count": jadx.user_classes_count,
+                    "output": jadx.output_dir or (str(jadx_output.resolve()) if jadx_output is not None else ""),
                     "note": jadx.note,
                 })
                 if jadx.status in ("success", "partial"):
                     report.steps_executed.append(module_name)
                     jadx_classes += jadx.classes_count
+                    jadx_user_classes += jadx.user_classes_count
                     for finding in jadx.findings:
+                        fkey = (
+                            finding.get("kind"),
+                            finding.get("class_path"),
+                            finding.get("method"),
+                            finding.get("line_no"),
+                            finding.get("evidence"),
+                        )
+                        if fkey in seen_jadx_findings:
+                            continue
+                        seen_jadx_findings.add(fkey)
                         converted = _audit_from_finding(finding, module_name)
                         converted.verdict = V_LIKELY
                         report.findings.append(converted)
@@ -1001,6 +1514,15 @@ def run_android_audit(
             report.metadata["jadx_coverage"] = {
                 "targets": len(jadx_targets),
                 "classes_decompiled": jadx_classes,
+                "user_classes_count": jadx_user_classes,
+                "source_index": {
+                    "package_name": primary_source_index.get("package_name", package_name),
+                    "total_java_files": primary_source_index.get("total_java_files", jadx_classes),
+                    "user_app_count": primary_source_index.get("user_app_count", jadx_user_classes),
+                    "primary_package_count": primary_source_index.get("primary_package_count", 0),
+                    "library_framework_count": primary_source_index.get("library_framework_count", 0),
+                    "top_user_files": primary_source_index.get("top_user_files", [])[:50],
+                },
                 "target_results": jadx_target_results,
                 "dex_targets_expected": int(
                     report.metadata.get("dex_semantic_coverage", {}).get(
@@ -1013,7 +1535,7 @@ def run_android_audit(
                     )
                 ),
             }
-            checkpoint("jadx", output=persistent_artifacts)
+            checkpoint("jadx", output=persistent_artifacts or source_export_root)
         except Exception as exc:  # noqa: BLE001
             report.steps_skipped.append(f"jadx_bridge:{exc}")
 
@@ -1136,11 +1658,15 @@ def run_android_audit(
             from src.analysis.dex_reflection_tracker import scan_smali_text as dref_scan
             from src.analysis.logcat_sensitive import scan_source_text as logcat_scan
             from src.analysis.webview_bridge_finder import scan_source_text as wb_scan
-            if not smali_blob:
+            if is_flutter_aot:
+                report.steps_skipped.append(
+                    "smali-java-rules:skipped-flutter-aot-stub (logic resides in libapp.so Dart AOT)"
+                )
+            elif not smali_blob:
                 report.steps_skipped.append(
                     "smali-corpus:unavailable (raw DEX is not valid Smali/source text)"
                 )
-            if smali_blob:
+            if smali_blob and not is_flutter_aot:
                 from src.analysis.android_root_scanner import (
                     scan_smali_text as root_scan,
                 )
@@ -1273,6 +1799,17 @@ def run_android_audit(
                                 "status": registration.status,
                                 "statically_named": registration.statically_named,
                                 "dynamically_registered_count": registration.resolved_count,
+                                "dynamically_registered": [
+                                    {
+                                        "name": item.java_name,
+                                        "signature": item.signature,
+                                        "address": hex(item.fn_addr),
+                                    }
+                                    for item in registration.dynamically_registered
+                                ],
+                                "stack_registration_hints": list(
+                                    registration.stack_registration_hints
+                                ),
                                 "jni_onload_present": registration.jni_onload_present,
                                 "registernatives_imported": registration.registernatives_imported,
                                 "note": registration.note,
@@ -1635,6 +2172,13 @@ def run_android_audit(
         checkpoint("finding_evidence", output=persistent_artifacts)
     except Exception as exc:  # noqa: BLE001
         report.steps_skipped.append(f"finding_evidence:{exc}")
+
+    if source_export_root is not None:
+        try:
+            summary_path = _write_export_summary_markdown(source_export_root, report)
+            report.metadata["export_summary_path"] = str(summary_path)
+        except OSError:
+            pass
 
     if decode_workspace is not None:
         decode_workspace.cleanup()
