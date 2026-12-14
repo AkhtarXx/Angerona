@@ -14,6 +14,7 @@ requirements and are not all qualified.
 - [Review guide](REVIEW_GUIDE.md): suggested reading order and important boundaries.
 - [Architecture](docs/codebase/ARCHITECTURE.md): components, data flow and trust model.
 - [Verification](docs/VERIFICATION.md): actual results, environment and limitations.
+- [2000–2026 RE Competition Benchmark & Winner Gap Analysis](docs/COMPETITION_BENCHMARK_2000_2026.md): 21-target blind baseline vs. winner methodologies and verified Before/After scorecard across desktop, mobile, and multi-era targets.
 - [Reconstruction quality benchmark](benchmarks/reconstruction_bench/README.md) and comparative release criteria.
 - [Global RE Labs Research Compendium](docs/GLOBAL_RE_LABS_RESEARCH.md): country-by-country survey of AI/LLM decompilation & source-reconstruction research labs (2020–2026).
 - [Hardened, Encrypted, Obfuscated & Stripped Binary Research Compendium](docs/HARDENED_BINARY_RE_RESEARCH.md): country-wise & lab-wise survey of packing, runtime unpacking, string/payload decryption, crypto ID, anti-analysis tracing, CFF/MBA/VM deobfuscation, and stripped Go/Rust/C++/Mach-O/PE recovery (2020–2026).
@@ -74,7 +75,9 @@ Reconstruction supports Cloudflare Workers AI or a local OpenAI-compatible
 endpoint (llama.cpp, vLLM, Ollama, LM Studio). See
 [`docs/AI_PROVIDERS.md`](docs/AI_PROVIDERS.md) for provider flags, data egress,
 and budgets. The real CTF benchmark and writeup gap analysis are in
-[`docs/CTF_BENCHMARK.md`](docs/CTF_BENCHMARK.md).
+[`docs/CTF_BENCHMARK.md`](docs/CTF_BENCHMARK.md), and the 2000–2026 multi-era
+desktop/mobile competition benchmark & verified Before/After scorecard are in
+[`docs/COMPETITION_BENCHMARK_2000_2026.md`](docs/COMPETITION_BENCHMARK_2000_2026.md).
 
 Reconstruction is language-aware: it refuses to generate C for non-C targets
 (Go, Python/PyInstaller, C#/.NET AOT) unless `--allow-non-c-reconstruction` is
