@@ -43,8 +43,51 @@ MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
 PYZ_MAGIC = b"PYZ\x00"
 COOKIE_SIZE = 88
 _MAX_MEMBER_BYTES = 256 * 1024 * 1024
+_MAX_PYZ_MEMBER_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 _MAX_ENTRIES = 4000
+_MAX_PYZ_ENTRIES = 4000
+
+_STDLIB_TOP_LEVEL: frozenset[str] = frozenset(
+    getattr(__import__("sys"), "stdlib_module_names", frozenset())
+) | frozenset({
+    "__future__", "_bootlocale", "_collections_abc", "_compat_pickle",
+    "_compression", "_dummy_thread", "_markupbase", "_osx_support",
+    "_py_abc", "_pydecimal", "_pyio", "_sitebuiltins", "_strptime",
+    "_threading_local", "_weakrefset", "abc", "aifc", "argparse", "ast",
+    "asynchat", "asyncio", "asyncore", "base64", "bdb", "binhex", "bisect",
+    "bz2", "calendar", "cgi", "cgitb", "chunk", "cmd", "code", "codecs",
+    "codeop", "collections", "colorsys", "compileall", "concurrent",
+    "configparser", "contextlib", "contextvars", "copy", "copyreg", "cProfile",
+    "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm",
+    "decimal", "difflib", "dis", "distutils", "doctest", "dummy_threading",
+    "email", "encodings", "enum", "filecmp", "fileinput", "fnmatch",
+    "formatter", "fractions", "ftplib", "functools", "genericpath", "getopt",
+    "getpass", "gettext", "glob", "graphlib", "gzip", "hashlib", "heapq",
+    "hmac", "html", "http", "imaplib", "imghdr", "imp", "importlib", "inspect",
+    "io", "ipaddress", "json", "keyword", "lib2to3", "linecache", "locale",
+    "logging", "lzma", "mailbox", "mailcap", "mimetypes", "modulefinder",
+    "multiprocessing", "netrc", "nntplib", "ntpath", "nturl2path", "numbers",
+    "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle",
+    "pickletools", "pipes", "pkgutil", "platform", "plistlib", "poplib",
+    "posixpath", "pprint", "profile", "pstats", "pty", "py_compile", "pyclbr",
+    "pydoc", "pydoc_data", "queue", "quopri", "random", "re", "reprlib",
+    "rlcompleter", "runpy", "sched", "secrets", "selectors", "shelve", "shlex",
+    "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket",
+    "socketserver", "sqlite3", "sre_compile", "sre_constants", "sre_parse",
+    "ssl", "stat", "statistics", "string", "stringprep", "struct",
+    "subprocess", "sunau", "symbol", "symtable", "sysconfig", "tabnanny",
+    "tarfile", "telnetlib", "tempfile", "textwrap", "this", "threading",
+    "timeit", "tkinter", "token", "tokenize", "tomllib", "trace", "traceback",
+    "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
+    "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref",
+    "webbrowser", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile",
+    "zipimport", "zoneinfo",
+})
+
+_PYI_BOOTSTRAP_PREFIXES = (
+    "pyi_", "pyiboot", "pyimod", "_pyi_", "pyi_rth_",
+)
 
 # pyver (major*100+minor) -> CPython pyc magic word (low 16 bits).
 _PYVER_MAGIC = {
@@ -110,6 +153,7 @@ class PyInstallerReport:
     main_script: str = ""
     pyz: str = ""
     members: list[ExtractedMember] = field(default_factory=list)
+    pyz_members: list[dict[str, Any]] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
 
@@ -124,6 +168,7 @@ class PyInstallerReport:
             "pyz": self.pyz,
             "entries": [e.as_dict() for e in self.entries],
             "members": [m.as_dict() for m in self.members],
+            "pyz_members": list(self.pyz_members),
             "unresolved": self.unresolved,
             "evidence": self.evidence,
         }
@@ -261,6 +306,159 @@ def fix_pyc_header(marshaled: bytes, pyc_magic: bytes) -> bytes:
     return pyc_magic + b"\x00" * 12 + marshaled
 
 
+def _classify_pyz_module(name: str) -> tuple[bool, str]:
+    """Return ``(is_stdlib, category)`` for a PYZ module name."""
+    top = name.split(".", 1)[0]
+    if any(name.startswith(p) or top.startswith(p) for p in _PYI_BOOTSTRAP_PREFIXES):
+        return True, "pyinstaller_bootstrap"
+    if top in _STDLIB_TOP_LEVEL:
+        return True, "stdlib"
+    return False, "user"
+
+
+def _decompress_pyz_member(blob: bytes, max_bytes: int = _MAX_PYZ_MEMBER_BYTES) -> bytes:
+    """Bounded zlib decompression for PYZ entries (rejects decompression bombs)."""
+    if not blob:
+        raise ValueError("empty PYZ member")
+    d = zlib.decompressobj()
+    out = d.decompress(blob, max_bytes + 1)
+    if len(out) > max_bytes or d.unconsumed_tail:
+        raise ValueError("PYZ member decompression exceeds safety cap")
+    tail = d.flush(max(1, max_bytes - len(out) + 1))
+    out += tail
+    if len(out) > max_bytes:
+        raise ValueError("PYZ member decompression exceeds safety cap")
+    return out
+
+
+def extract_pyz_archive(
+    pyz_path_or_bytes: str | Path | bytes | bytearray,
+    out_dir: str | Path | None = None,
+    *,
+    extract_stdlib: bool = True,
+) -> list[dict[str, Any]]:
+    """Safely unpack a PyInstaller ``PYZ\\x00`` archive using clean-room ``marshal_lite``.
+
+    Never calls CPython's ``marshal.loads()`` and never executes any target code.
+    Supports both PyInstaller TOC layouts:
+      - ``dict[str, tuple[int, int, int]]`` (PyInstaller 3.x / older)
+      - ``list[tuple[str, tuple[int, int, int]]]`` (PyInstaller 4.x–6.x)
+
+    Each extracted module is written under a safe, content-addressed ordinal
+    filename with a valid 16-byte CPython ``.pyc`` header prepended.
+    Returns a list of extracted module metadata dicts.
+    """
+    import struct
+
+    from src.processors.pyc import MarshalError, magic_to_version_info, read_marshal
+
+    if isinstance(pyz_path_or_bytes, (bytes, bytearray, memoryview)):
+        data = bytes(pyz_path_or_bytes)
+        default_out = None
+    else:
+        p = Path(pyz_path_or_bytes)
+        if not p.is_file():
+            return []
+        data = p.read_bytes()
+        default_out = p.parent / f"{p.stem}_pyz_extracted"
+
+    if len(data) < 16 or data[:4] != PYZ_MAGIC:
+        return []
+
+    pyz_magic = data[4:8]
+    ver_tuple, _tag, _magic_int = magic_to_version_info(pyz_magic)
+    toc_offset = struct.unpack_from("!i", data, 8)[0]
+    if toc_offset < 12 or toc_offset >= len(data):
+        return []
+
+    try:
+        toc_obj = read_marshal(data[toc_offset:], python_version=ver_tuple)
+    except MarshalError:
+        return []
+
+    items: list[tuple[str, tuple[int, int, int]]] = []
+    if isinstance(toc_obj, dict):
+        for k, v in toc_obj.items():
+            name = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+            if isinstance(v, (tuple, list)) and len(v) == 3:
+                items.append((name, (int(v[0]), int(v[1]), int(v[2]))))
+    elif isinstance(toc_obj, (list, tuple)):
+        for elem in toc_obj:
+            if isinstance(elem, (tuple, list)) and len(elem) == 2:
+                k, v = elem
+                name = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+                if isinstance(v, (tuple, list)) and len(v) == 3:
+                    items.append((name, (int(v[0]), int(v[1]), int(v[2]))))
+    else:
+        return []
+
+    dest_root = Path(out_dir) if out_dir is not None else default_out
+    if dest_root is not None:
+        (dest_root / "user").mkdir(parents=True, exist_ok=True)
+        if extract_stdlib:
+            (dest_root / "stdlib").mkdir(parents=True, exist_ok=True)
+
+    results: list[dict[str, Any]] = []
+    total_extracted = 0
+
+    for idx, (mod_name, (ispkg, pos, length)) in enumerate(items[:_MAX_PYZ_ENTRIES]):
+        is_stdlib, category = _classify_pyz_module(mod_name)
+        entry_meta: dict[str, Any] = {
+            "name": mod_name,
+            "ispkg": int(ispkg),
+            "pos": int(pos),
+            "length": int(length),
+            "is_stdlib": is_stdlib,
+            "category": category,
+            "path": "",
+            "sha256": "",
+            "size": 0,
+            "status": "ok",
+        }
+        if is_stdlib and not extract_stdlib:
+            entry_meta["status"] = "skipped-stdlib"
+            results.append(entry_meta)
+            continue
+        if pos < 0 or length <= 0 or pos + length > len(data):
+            entry_meta["status"] = "failed: out-of-bounds"
+            results.append(entry_meta)
+            continue
+        if length > _MAX_PYZ_MEMBER_BYTES:
+            entry_meta["status"] = "skipped-oversize"
+            results.append(entry_meta)
+            continue
+
+        compressed_blob = data[pos:pos + length]
+        try:
+            marshaled = _decompress_pyz_member(compressed_blob, _MAX_PYZ_MEMBER_BYTES)
+        except Exception as exc:  # noqa: BLE001
+            entry_meta["status"] = f"failed: {type(exc).__name__}"
+            results.append(entry_meta)
+            continue
+
+        total_extracted += len(marshaled)
+        if total_extracted > _MAX_TOTAL_BYTES:
+            entry_meta["status"] = "skipped-budget"
+            results.append(entry_meta)
+            break
+
+        pyc_bytes = fix_pyc_header(marshaled, pyz_magic)
+        digest = hashlib.sha256(marshaled).hexdigest()
+        entry_meta["sha256"] = digest
+        entry_meta["size"] = len(pyc_bytes)
+
+        if dest_root is not None:
+            sub = "stdlib" if is_stdlib else "user"
+            safe_name = f"{idx:04d}_{_sanitize(mod_name)}_{digest[:8]}.pyc"
+            target = dest_root / sub / safe_name
+            target.write_bytes(pyc_bytes)
+            entry_meta["path"] = str(target)
+
+        results.append(entry_meta)
+
+    return results
+
+
 def extract_pyinstaller(
     binary_path: str | Path,
     out_dir: str | Path | None = None,
@@ -352,10 +550,19 @@ def extract_pyinstaller(
                     report.unresolved.append(
                         f"PYZ magic {inner_magic.hex()} != cookie magic {pyc_magic.hex()}"
                     )
-            report.evidence.append(
-                "PYZ bundle present; internal module TOC parsing is Phase 2 "
-                "(requires the safe marshal reader) — members are not listed yet"
-            )
+            if is_pyz:
+                pyz_extracted = extract_pyz_archive(
+                    raw,
+                    out / "pyz_modules",
+                    extract_stdlib=True,
+                )
+                report.pyz_members.extend(pyz_extracted)
+                user_pyz = [m for m in pyz_extracted if not m.get("is_stdlib") and m.get("status") == "ok"]
+                ok_pyz = [m for m in pyz_extracted if m.get("status") == "ok"]
+                report.evidence.append(
+                    f"PYZ bundle unpacked safely via marshal_lite: {len(ok_pyz)} module(s) "
+                    f"({len(user_pyz)} non-stdlib/user module(s))"
+                )
         else:
             target = out / f"{safe}.opt"
             target.write_bytes(raw)

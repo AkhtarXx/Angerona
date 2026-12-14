@@ -40,6 +40,82 @@ def _resolve_engine(ns) -> str:
     return getattr(ns, "engine", None) or default_engine()
 
 
+def _safe_json_default(obj: object) -> object:
+    """Belt-and-suspenders JSON encoder resilient to raw bytes and Path values."""
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        raw = bytes(obj)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.hex()
+    if isinstance(obj, Path):
+        return str(obj)
+    return str(obj)
+
+
+def _filter_supported_kwargs(func, extra_kwargs: dict) -> dict:
+    """Forward only keyword args accepted by ``func`` (or all if ``**kwargs`` is present)."""
+    import inspect
+
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return dict(extra_kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(extra_kwargs)
+    return {k: v for k, v in extra_kwargs.items() if k in params}
+
+
+def _add_ghidra_scope_args(p: argparse.ArgumentParser) -> None:
+    """Attach cross-track firmware & selective-decompilation flags (Section 3.1)."""
+    p.add_argument(
+        "--processor",
+        default=None,
+        help="Explicit Ghidra processor language ID (e.g. avr8:LE:16:default, ARM:LE:32:Cortex).",
+    )
+    p.add_argument(
+        "--loader",
+        default=None,
+        help="Explicit Ghidra loader class (e.g. BinaryLoader, IntelHexLoader).",
+    )
+    p.add_argument(
+        "--base-addr",
+        default=None,
+        help="Base load address for raw/firmware binaries (hex or decimal, e.g. 0x0).",
+    )
+    p.add_argument(
+        "--functions",
+        default=None,
+        help="Comma-separated function names or hex addresses for selective decompilation.",
+    )
+
+
+def _build_ghidra_analyze_kwargs(ns) -> dict:
+    """Build non-None Section 3.1 GhidraEngine.analyze keyword arguments from CLI flags."""
+    extra: dict = {}
+    processor = getattr(ns, "processor", None)
+    loader = getattr(ns, "loader", None)
+    base_addr = getattr(ns, "base_addr", None)
+    functions_raw = getattr(ns, "functions", None)
+    if processor:
+        extra["processor"] = str(processor)
+    if loader:
+        extra["loader"] = str(loader)
+    if base_addr is not None and str(base_addr).strip() != "":
+        base_str = str(base_addr).strip()
+        try:
+            base_str = hex(int(base_str, 0))
+        except ValueError:
+            pass
+        extra["loader_args"] = ["-loader-baseAddr", base_str]
+    if functions_raw:
+        targets = [item.strip() for item in str(functions_raw).split(",") if item.strip()]
+        if targets:
+            extra["target_functions"] = targets
+    return extra
+
+
 def _apply_privacy_mode(ns) -> str | None:
     """Apply the privacy preset and fail closed unless the agent is local."""
     if not getattr(ns, "privacy_mode", False):
@@ -262,6 +338,17 @@ def _cmd_android_audit(ns) -> int:
             flush=True,
         )
 
+    android_extra_raw = {
+        "export_source_dir": (
+            str(Path(ns.export_source).expanduser().resolve())
+            if getattr(ns, "export_source", None)
+            else None
+        ),
+        "allow_ghidra_native_triage": bool(getattr(ns, "allow_native_triage", False)),
+        "strict_dex_roundtrip": bool(getattr(ns, "strict_dex_roundtrip", False)),
+    }
+    android_extra = _filter_supported_kwargs(run_android_audit, android_extra_raw)
+
     report = run_android_audit(
         ns.apk,
         expected_package=ns.expected_package,
@@ -289,8 +376,9 @@ def _cmd_android_audit(ns) -> int:
         native_ownership_manifest=ns.native_ownership_manifest,
         native_universe=ns.native_universe,
         native_lane_epoch_id=ns.native_lane_epoch_id,
+        **android_extra,
     )
-    rendered = json.dumps(report.as_dict(), indent=2, default=str)
+    rendered = json.dumps(report.as_dict(), indent=2, default=_safe_json_default)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(rendered + "\n", encoding="utf-8")
@@ -381,20 +469,27 @@ def _cmd_analyze(ns) -> int:
     from .engines import make_engine
     if getattr(ns, "sandbox", False):
         os.environ["ANGERONA_SANDBOX"] = "1"
-    engine = make_engine(load_config(_resolve_engine(ns)))
+    ghidra_extra = _build_ghidra_analyze_kwargs(ns)
+    engine_name = getattr(ns, "engine", None)
+    if not engine_name and (ghidra_extra.get("processor") or ghidra_extra.get("loader")):
+        engine_name = "ghidra"
+    resolved_engine = engine_name or default_engine()
+    engine = make_engine(load_config(resolved_engine))
+    forwarded = _filter_supported_kwargs(engine.analyze, ghidra_extra)
     try:
         data = engine.analyze(ns.binary, decompile=ns.decompile,
                               max_functions=ns.max_functions, force=ns.force,
-                              timeout=0 if getattr(ns, "no_timeout", False) else None)
+                              timeout=0 if getattr(ns, "no_timeout", False) else None,
+                              **forwarded)
     except EngineError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     md = data.get("metadata", {})
     funcs = data.get("functions", [])
     if ns.json:
-        print(json.dumps({**data, "function_count": len(funcs)}, indent=2))
+        print(json.dumps({**data, "function_count": len(funcs)}, indent=2, default=_safe_json_default))
         return 0
-    print(f"engine        : {_resolve_engine(ns)}")
+    print(f"engine        : {resolved_engine}")
     print(f"binary        : {ns.binary}")
     print(f"format        : {md.get('executable_format')}  ({md.get('language_id')})")
     print(f"sha256        : {md.get('sha256')}")
@@ -406,14 +501,39 @@ def _cmd_analyze(ns) -> int:
 
 def _cmd_decompile(ns) -> int:
     from .engines import make_engine
-    engine = make_engine(load_config(_resolve_engine(ns)))
+    ghidra_extra = _build_ghidra_analyze_kwargs(ns)
+    engine_name = getattr(ns, "engine", None)
+    if not engine_name and (ghidra_extra.get("processor") or ghidra_extra.get("loader")):
+        engine_name = "ghidra"
+    engine = make_engine(load_config(engine_name or default_engine()))
+    decomp_extra = _filter_supported_kwargs(engine.decompile_function, ghidra_extra)
     try:
-        fn = engine.decompile_function(ns.binary, ns.function)
+        if (ghidra_extra.get("processor") or ghidra_extra.get("loader")) and not decomp_extra:
+            # Pre-seed project with explicit firmware processor/loader when decompile_function
+            # itself does not take processor/loader kwargs.
+            targets = list(ghidra_extra.get("target_functions") or [])
+            if ns.function and ns.function not in targets:
+                targets.insert(0, ns.function)
+            analyze_extra = _filter_supported_kwargs(
+                engine.analyze, {**ghidra_extra, "target_functions": targets}
+            )
+            dump = engine.analyze(ns.binary, decompile=True, max_functions=max(1, len(targets)), **analyze_extra)
+            funcs = dump.get("functions") or []
+            fn = next(
+                (
+                    f for f in funcs
+                    if str(f.get("name", "")) == ns.function
+                    or str(f.get("entry", "")).lower().lstrip("0x") == ns.function.lower().lstrip("0x")
+                ),
+                funcs[0] if funcs else {"name": ns.function, "decompiled": "(no output)"},
+            )
+        else:
+            fn = engine.decompile_function(ns.binary, ns.function, **decomp_extra)
     except EngineError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if ns.json:
-        print(json.dumps(fn, indent=2))
+        print(json.dumps(fn, indent=2, default=_safe_json_default))
     else:
         print(f"// {fn.get('signature')}  @ {fn.get('entry')}")
         print(f"// callers={fn.get('callers')} callees={fn.get('callees')}")
@@ -439,8 +559,12 @@ def _cmd_sota_analyze(ns) -> int:
 
     if ns.sandbox:
         os.environ["ANGERONA_SANDBOX"] = "1"
-    engine_cfg = load_config(_resolve_engine(ns))
-    engine = make_engine(engine_cfg)
+    ghidra_extra = _build_ghidra_analyze_kwargs(ns)
+    engine_name = getattr(ns, "engine", None)
+    if not engine_name and (ghidra_extra.get("processor") or ghidra_extra.get("loader")):
+        engine_name = "ghidra"
+    resolved_engine = engine_name or default_engine()
+    engine_cfg = load_config(resolved_engine)
 
     ws = RunWorkspace.create(engine_cfg.state_dir / "runs", ns.binary)
     ckpt = CheckpointDB(ws.checkpoint_db_path)
@@ -449,24 +573,57 @@ def _cmd_sota_analyze(ns) -> int:
     # Phase 2 Step 0: multi-source triage with confidence scoring
     triager = MultiSourceTriager()
     triage_profile = triager.triage(ns.binary)
-    ws.save_raw("triage_profile.json", json.dumps(triage_profile.__dict__, indent=2, default=str))
+    ws.save_raw("triage_profile.json", json.dumps(triage_profile.__dict__, indent=2, default=_safe_json_default))
 
-    try:
-        data = engine.analyze(
-            ns.binary,
-            decompile=True,
-            max_functions=ns.max_functions,
-            force=ns.force,
-            timeout=0 if getattr(ns, "no_timeout", False) else None,
-        )
-        ws.save_raw("engine_export_full.json", json.dumps(data, indent=2))
-    except Exception as exc:
-        print(f"error: engine analysis failed: {exc}", file=sys.stderr)
-        return 1
+    custom_isa = getattr(ns, "isa", None)
+    if custom_isa:
+        # Honor --isa by routing to CustomIsaAnalyzer instead of ignoring the flag!
+        from .processors._register_defaults import register_defaults, register_managed_defaults
+        from .processors.analyzer import CustomIsaAnalyzer
 
-    graph = AnalysisGraph()
-    graph.from_engine_json(data)
-    ws.save_raw("analysis_graph.json", json.dumps(graph.to_json(), indent=2))
+        register_defaults()
+        register_managed_defaults()
+        base_addr_raw = getattr(ns, "base_addr", None)
+        base_addr = int(str(base_addr_raw), 0) if base_addr_raw else 0
+        try:
+            custom_res = CustomIsaAnalyzer(custom_isa).analyze(ns.binary, base_addr=base_addr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: custom ISA analysis ({custom_isa}) failed: {exc}", file=sys.stderr)
+            return 1
+        graph = custom_res["graph"]
+        ws.save_raw("analysis_graph.json", json.dumps(graph.to_json(), indent=2, default=_safe_json_default))
+        ws.save_raw("cfgs.json", json.dumps(custom_res["cfgs"], indent=2, default=_safe_json_default))
+        ws.save_raw("stack_frames.json", json.dumps(custom_res["frames"], indent=2, default=_safe_json_default))
+        ws.save_raw("indirect_flow.json", json.dumps(custom_res["indirect_tables"], indent=2, default=_safe_json_default))
+        data = {
+            "metadata": {"isa": custom_isa, "base_addr": hex(base_addr)},
+            "functions": [
+                {"name": n.name, "entry": n.address}
+                for n in graph.nodes
+                if n.kind == "function"
+            ],
+        }
+    else:
+        engine = make_engine(engine_cfg)
+        forwarded = _filter_supported_kwargs(engine.analyze, ghidra_extra)
+        try:
+            data = engine.analyze(
+                ns.binary,
+                decompile=True,
+                max_functions=ns.max_functions,
+                force=ns.force,
+                timeout=0 if getattr(ns, "no_timeout", False) else None,
+                **forwarded,
+            )
+            ws.save_raw("engine_export_full.json", json.dumps(data, indent=2, default=_safe_json_default))
+        except Exception as exc:
+            print(f"error: engine analysis failed: {exc}", file=sys.stderr)
+            return 1
+
+        graph = AnalysisGraph()
+        graph.from_engine_json(data)
+        ws.save_raw("analysis_graph.json", json.dumps(graph.to_json(), indent=2, default=_safe_json_default))
+
     try:
         graph.save_sqlite(ws.raw_dir / "analysis_graph.sqlite3")
     except Exception as exc:  # noqa: BLE001 — snapshot is a convenience index
@@ -487,8 +644,8 @@ def _cmd_sota_analyze(ns) -> int:
         for name, match in matches.items():
             if match.get("matched"):
                 lib_marks[name] = True
-        ws.save_raw("library_matches.json", json.dumps(matches, indent=2))
-    ws.save_raw("library_classification.json", json.dumps(library_report, indent=2))
+        ws.save_raw("library_matches.json", json.dumps(matches, indent=2, default=_safe_json_default))
+    ws.save_raw("library_classification.json", json.dumps(library_report, indent=2, default=_safe_json_default))
 
     xref = XrefGraph(graph, library_marks=lib_marks)
     xref.save_json(ws.graph_dir / "xref_graph.json")
@@ -496,9 +653,9 @@ def _cmd_sota_analyze(ns) -> int:
     # Phase 2 Step 1: type/structure recovery
     type_agent = TypeRecoveryAgent(graph)
     signatures = type_agent.recover_signatures()
-    ws.save_raw("type_signatures.json", json.dumps({k: v.as_dict() for k, v in signatures.items()}, indent=2))
+    ws.save_raw("type_signatures.json", json.dumps({k: v.as_dict() for k, v in signatures.items()}, indent=2, default=_safe_json_default))
     structures = type_agent.recover_structures(max_structs=200)
-    ws.save_raw("recovered_structures.json", json.dumps([s.as_dict() for s in structures], indent=2))
+    ws.save_raw("recovered_structures.json", json.dumps([s.as_dict() for s in structures], indent=2, default=_safe_json_default))
 
     # Phase 2 Step 2: C++/RTTI/vtable recovery
     cpp_agent = CppRecoveryAgent(graph)
@@ -508,16 +665,16 @@ def _cmd_sota_analyze(ns) -> int:
         json.dumps(
             {name: recovered.as_dict() for name, recovered in classes.items()},
             indent=2,
-            default=str,
+            default=_safe_json_default,
         ),
     )
 
     hunter = SinkHunter(xref)
     sink_report = hunter.run(max_depth=16)
-    ws.save_raw("sink_report.json", json.dumps(sink_report, indent=2))
+    ws.save_raw("sink_report.json", json.dumps(sink_report, indent=2, default=_safe_json_default))
 
     summary = xref.summary()
-    ws.save_raw("graph_summary.json", json.dumps(summary, indent=2))
+    ws.save_raw("graph_summary.json", json.dumps(summary, indent=2, default=_safe_json_default))
 
     ckpt.record_mutations(
         root_ck.id,
@@ -534,9 +691,18 @@ def _cmd_sota_analyze(ns) -> int:
     )
 
     if ns.json:
-        print(json.dumps({"workspace": str(ws.root), **summary, **sink_report}, indent=2, default=str))
+        print(json.dumps({
+            "workspace": str(ws.root),
+            "isa": custom_isa,
+            "triage": triage_profile.__dict__,
+            "signatures_count": len(signatures),
+            "structures_count": len(structures),
+            "cpp_classes_count": len(classes),
+            **summary,
+            **sink_report,
+        }, indent=2, default=_safe_json_default))
         return 0
-    print(f"engine        : {_resolve_engine(ns)}")
+    print(f"engine        : {f'custom-isa:{custom_isa}' if custom_isa else resolved_engine}")
     print(f"binary        : {ns.binary}")
     print(f"workspace     : {ws.root}")
     print(f"nodes/edges   : {summary['nodes']} / {summary['edges']}")
@@ -545,14 +711,6 @@ def _cmd_sota_analyze(ns) -> int:
     print(f"structures    : {len(structures)}")
     print(f"cpp classes   : {len(classes)}")
     print(f"sinks         : {sink_report['total_sinks']} ({sink_report['reachable_sinks']} reachable)")
-    if ns.json:
-        print(json.dumps({"workspace": str(ws.root),
-                          "triage": triage_profile.__dict__,
-                          "summary": summary,
-                          "signatures_count": len(signatures),
-                          "structures_count": len(structures),
-                          "cpp_classes_count": len(classes),
-                          **sink_report}, indent=2, default=str))
     return 0
 
 
@@ -655,9 +813,14 @@ def _run_sota_batch(ns):
     from .engines.selector import select_engine
 
     explicit_engine = getattr(ns, "engine", None)
+    ghidra_extra = _build_ghidra_analyze_kwargs(ns)
     if explicit_engine:
         selected_engine = explicit_engine
         selection_reason = f"explicit --engine override ({explicit_engine})"
+        auto_mode = False
+    elif ghidra_extra.get("processor") or ghidra_extra.get("loader"):
+        selected_engine = "ghidra"
+        selection_reason = "explicit --processor/--loader firmware override (ghidra)"
         auto_mode = False
     else:
         selected_engine, selection_reason = select_engine(
@@ -667,9 +830,19 @@ def _run_sota_batch(ns):
         auto_mode = True
 
     stages = ns.stages.split(",") if ns.stages else list(DEFAULT_STAGES)
+    extra_tags: dict[str, str] = {}
+    if ghidra_extra.get("processor"):
+        extra_tags["processor"] = str(ghidra_extra["processor"])
+    if ghidra_extra.get("loader"):
+        extra_tags["loader"] = str(ghidra_extra["loader"])
+    if ghidra_extra.get("loader_args"):
+        extra_tags["loader_args"] = " ".join(str(x) for x in ghidra_extra["loader_args"])
+    if ghidra_extra.get("target_functions"):
+        extra_tags["target_functions"] = ",".join(str(x) for x in ghidra_extra["target_functions"])
 
     def run_engine(engine_name: str):
         cfg = load_config(engine_name)
+        spec_extra = _filter_supported_kwargs(BatchJobSpec, ghidra_extra)
         spec = BatchJobSpec(
             binary=ns.binary,
             engine=engine_name,
@@ -680,6 +853,8 @@ def _run_sota_batch(ns):
             type_library=ns.type_library,
             output_dir=ns.output_dir,
             stages=stages,
+            tags=extra_tags,
+            **spec_extra,
         )
         spine = BatchSpine(
             state_dir=cfg.state_dir / "runs",
@@ -1060,34 +1235,98 @@ def _cmd_sota_batch(ns) -> int:
 
 
 def _cmd_analyze_any(ns) -> int:
-    """Format-agnostic ingest → unpack → lift → analyze → verdict.
+    """Format-agnostic ingest -> unpack -> lift -> runtime-route -> verdict.
 
     Never exits non-zero on degraded analysis; exit 2 is reserved for machine-level
     failure (path missing, args malformed). Honest ``unresolved`` lists fill the gap.
     """
-    from .analysis.format_detector import detect
-    from .analysis.archive_router import route as archive_route
+    import tempfile
+    import zipfile
+
+    from .analysis.archive_router import inspect_embedded_cab, route as archive_route
     from .analysis.blob_fingerprint import fingerprint as blob_fingerprint
-    from .analysis.packing_detect import detect_packing_file
-    from .analysis.refusal import decide_refusal
+    from .analysis.dotnet_singlefile import (
+        detect_dotnet_singlefile,
+        inspect_clr_assembly,
+        unpack_dotnet_singlefile,
+    )
+    from .analysis.format_detector import detect
+    from .analysis.go_summary import summarize_go_binary
     from .analysis.lifters import LiftRequest
     from .analysis.lifters.registry import dual_lift
+    from .analysis.packing_detect import detect_packing_file
+    from .analysis.prod_binary_recovery import _find_pclntab_blob, recover_rust_metadata
+    from .analysis.pyinstaller_extract import extract_pyinstaller, find_cookie
+    from .analysis.refusal import decide_refusal
+    from .processors.pyc import disassemble_pyc_to_clean_python
 
     binary = Path(ns.binary).expanduser().resolve()
     if not binary.is_file():
         print(f"error: binary not found: {binary}", file=sys.stderr)
         return 2
 
+    raw_bytes = binary.read_bytes()
+    out_opt = getattr(ns, "out", None)
+
     # ---- L0: detect ----
-    profile = detect(binary.read_bytes())
+    profile = detect(raw_bytes)
     layering: dict = {
         "l0_detect": profile.as_dict(),
         "l1_unpack": None, "l2_lift": None, "l3_analyze": None,
     }
 
+    # ---- Lightweight runtime-lane detection (works pre- and post-Track-2 merge) ----
+    is_apk = profile.family == "apk"
+    if not is_apk and profile.family == "zip":
+        try:
+            with zipfile.ZipFile(binary, "r") as zf:
+                is_apk = "AndroidManifest.xml" in zf.namelist()
+        except Exception:
+            is_apk = False
+
+    is_pyinstaller = (
+        profile.variant == "pyinstaller-pe"
+        or (profile.family == "pe" and find_cookie(raw_bytes) is not None)
+    )
+    dotnet_bundle = (
+        detect_dotnet_singlefile(binary)
+        if (profile.variant == "dotnet-singlefile-pe" or profile.family == "pe")
+        else None
+    )
+    is_dotnet_singlefile = dotnet_bundle is not None
+    is_classic_clr = (
+        not is_dotnet_singlefile
+        and (profile.family == "cil" or profile.variant == "dotnet-pe" or (
+            profile.family == "pe" and not is_pyinstaller and b"BSJB" in raw_bytes
+        ))
+    )
+    cab_info = (
+        inspect_embedded_cab(raw_bytes)
+        if (
+            profile.variant == "iexpress-cab-pe"
+            or profile.family == "cab"
+            or (profile.family == "pe" and not is_pyinstaller and not is_dotnet_singlefile)
+        )
+        else None
+    )
+    is_cab_sfx = cab_info is not None
+    is_go = (
+        profile.family in ("elf", "pe", "macho", "macho_fat")
+        and not is_pyinstaller
+        and not is_dotnet_singlefile
+        and _find_pclntab_blob(raw_bytes) is not None
+    )
+    is_dart_aot = (
+        profile.family in ("elf", "macho", "macho_fat", "pe")
+        and (b"_kDartVmSnapshotData" in raw_bytes or b"_kDartIsolateSnapshotData" in raw_bytes)
+    )
+
     # ---- L1: unpack / unwrap / de-blob ----
     route_children: list[dict] = []
-    if profile.container and ns.recursive:
+    should_route_archive = bool(
+        (profile.container or is_cab_sfx) and ns.recursive
+    )
+    if should_route_archive:
         verdict = archive_route(binary)
         layering["l1_unpack"] = {
             "children": [
@@ -1100,7 +1339,6 @@ def _cmd_analyze_any(ns) -> int:
             "truncated": verdict.truncated,
             "unresolved": verdict.unresolved[:20],
         }
-        # if we produced children, analyze each child independently
         for child in verdict.children[:20]:
             if child.extracted_path:
                 route_children.append({
@@ -1113,15 +1351,148 @@ def _cmd_analyze_any(ns) -> int:
     layering["l1_unpack"] = layering["l1_unpack"] or {}
     layering["l1_unpack"]["packing"] = packing.as_dict()
 
+    # ---- Runtime-specific clean-code lanes ----
+    runtime_lane = "native"
+    runtime_analysis: dict | None = None
+    bypass_packing_refusal = False
+
+    if is_apk:
+        runtime_lane = "android-apk"
+        bypass_packing_refusal = True
+        flutter_info: dict = {"available": False}
+        try:
+            from .analysis import flutter_dart_aot as _fda
+            flutter_info = {"available": True, **(_fda.inspect_flutter_apk(binary) or {})}
+        except ImportError:
+            flutter_info = {"available": False, "note": "flutter_dart_aot module not installed"}
+        except Exception as exc:  # noqa: BLE001
+            flutter_info = {"available": True, "error": str(exc)}
+        runtime_analysis = {
+            "lane": "android-apk",
+            "recommended_command": f"angerona android-audit {binary} --export-source <dir> --json",
+            "flutter": flutter_info,
+        }
+    elif is_pyinstaller:
+        runtime_lane = "pyinstaller"
+        bypass_packing_refusal = True
+        if out_opt:
+            pyi_rep = extract_pyinstaller(binary, Path(out_opt), extract_binaries=False)
+            lifted_main = None
+            main_members = [
+                m for m in pyi_rep.members
+                if m.kind == "s" and m.name == pyi_rep.main_script and m.status == "ok" and m.path
+            ]
+            if main_members:
+                lifted_main = disassemble_pyc_to_clean_python(main_members[0].path)
+        else:
+            with tempfile.TemporaryDirectory(prefix="angerona-pyi-") as tmp:
+                pyi_rep = extract_pyinstaller(binary, Path(tmp), extract_binaries=False)
+                lifted_main = None
+                main_members = [
+                    m for m in pyi_rep.members
+                    if m.kind == "s" and m.name == pyi_rep.main_script and m.status == "ok" and m.path
+                ]
+                if main_members:
+                    lifted_main = disassemble_pyc_to_clean_python(main_members[0].path)
+        user_pyz = [m for m in pyi_rep.pyz_members if not m.get("is_stdlib") and m.get("status") == "ok"]
+        runtime_analysis = {
+            "lane": "pyinstaller",
+            "python_version": pyi_rep.python_version,
+            "main_script": pyi_rep.main_script,
+            "toc_entries": pyi_rep.toc_entries,
+            "pyz_modules_extracted": len([m for m in pyi_rep.pyz_members if m.get("status") == "ok"]),
+            "pyz_user_modules": [m["name"] for m in user_pyz[:50]],
+            "main_pyc_ok": bool(lifted_main and lifted_main.get("ok")),
+            "main_pyc_imports": (lifted_main or {}).get("imports", []),
+            "main_pyc_pseudocode_preview": ((lifted_main or {}).get("pseudocode") or "")[:2000],
+            "recommended_command": f"angerona pyinstaller-extract {binary} --out <dir>",
+        }
+    elif is_dotnet_singlefile or is_classic_clr:
+        runtime_lane = "dotnet-singlefile" if is_dotnet_singlefile else "dotnet-clr"
+        bypass_packing_refusal = True
+        if out_opt:
+            dn_res = unpack_dotnet_singlefile(binary, Path(out_opt), extract_runtime=False, run_ilspy=False)
+        else:
+            with tempfile.TemporaryDirectory(prefix="angerona-dotnet-") as tmp:
+                dn_res = unpack_dotnet_singlefile(binary, Path(tmp), extract_runtime=False, run_ilspy=False)
+        runtime_analysis = {
+            "lane": runtime_lane,
+            "is_dotnet_singlefile": dn_res.get("is_dotnet_singlefile", False),
+            "is_clr": dn_res.get("is_clr", False),
+            "bundle": dn_res.get("bundle"),
+            "user_assemblies": dn_res.get("user_assemblies", []),
+            "runtime_assembly_count": len(dn_res.get("runtime_assemblies", [])),
+            "clr_inspection": dn_res.get("clr_inspection"),
+            "user_inspections": dn_res.get("user_inspections", []),
+            "recommended_command": f"angerona dotnet-unpack {binary} --out <dir> --json",
+        }
+    elif is_cab_sfx:
+        runtime_lane = "iexpress-cab-sfx"
+        bypass_packing_refusal = True
+        runtime_analysis = {
+            "lane": "iexpress-cab-sfx",
+            "cab_offset": hex(cab_info["cab_offset"]),
+            "cabinet_size": cab_info["cabinet_size"],
+            "version": cab_info["version"],
+            "files": cab_info["files"],
+            "recommended_command": f"angerona analyze-any {binary} --recursive --json",
+        }
+    elif is_go:
+        runtime_lane = "go"
+        bypass_packing_refusal = True
+        go_rep = summarize_go_binary(binary)
+        runtime_analysis = {
+            "lane": "go",
+            "go_version": go_rep.get("go_version", ""),
+            "main_module": go_rep.get("main_module", ""),
+            "total_functions": go_rep.get("total_functions", 0),
+            "user_function_count": go_rep.get("user_function_count", 0),
+            "crypto_encoding_packages": go_rep.get("crypto_encoding_packages", []),
+            "target_functions": go_rep.get("target_functions", []),
+            "recommended_ghidra_targets": go_rep.get("recommended_ghidra_targets", []),
+            "recommended_command": f"angerona go-summary {binary} --json",
+        }
+    elif is_dart_aot:
+        runtime_lane = "flutter-dart-aot"
+        bypass_packing_refusal = True
+        dart_info: dict = {"lane": "flutter-dart-aot"}
+        try:
+            from .analysis import flutter_dart_aot as _fda
+            dart_info.update(_fda.inspect_dart_aot_so(binary) or {})
+        except ImportError:
+            dart_info["note"] = "Dart AOT snapshot markers detected; run flutter-inspect when available"
+        except Exception as exc:  # noqa: BLE001
+            dart_info["error"] = str(exc)
+        dart_info["recommended_command"] = f"angerona flutter-inspect {binary} --json"
+        runtime_analysis = dart_info
+    elif profile.family in ("elf", "pe", "macho", "macho_fat"):
+        rust_meta = recover_rust_metadata(binary)
+        if rust_meta.is_rust_binary:
+            runtime_lane = "rust"
+            runtime_analysis = {
+                "lane": "rust",
+                **rust_meta.as_dict(),
+                "note": "Rust binary detected; prefer selective Ghidra decompilation over C reconstruct",
+            }
+    elif profile.family == "pyc":
+        runtime_lane = "pyc"
+        bypass_packing_refusal = True
+        lifted = disassemble_pyc_to_clean_python(raw_bytes)
+        runtime_analysis = {
+            "lane": "pyc",
+            "ok": lifted.get("ok", False),
+            "python_version": lifted.get("python_version", ""),
+            "imports": lifted.get("imports", []),
+            "code_object_count": lifted.get("code_object_count", 0),
+            "pseudocode_preview": (lifted.get("pseudocode") or "")[:2000],
+            "recommended_command": f"angerona pyc-decompile {binary}",
+        }
+
     blob_facts = None
     if profile.family.startswith("blob") or profile.family in ("", "raw"):
-        blob_facts = blob_fingerprint(binary.read_bytes())
+        blob_facts = blob_fingerprint(raw_bytes)
 
     # ---- L2: lift ----
-    # ISA-hint low-confidence block (critic HIGH): don't let a weak heuristic
-    # (e.g. two x86-prologue bytes in random data) drive the lifter into flagging
-    # an ARM blob as x86. Lifting requires CONFIRMED isa (>= 0.5) or explicit
-    # recognised vector-table corroboration.
     lift_note = None
     isa_confident = False
     if blob_facts and blob_facts.isa_hint != "unknown":
@@ -1133,7 +1504,7 @@ def _cmd_analyze_any(ns) -> int:
     if blob_facts and isa_confident:
         req = LiftRequest(
             isa=blob_facts.isa_hint,
-            bytes_code=binary.read_bytes()[: 256 * 1024],
+            bytes_code=raw_bytes[: 256 * 1024],
             base_address=blob_facts.base_candidates[0] if blob_facts.base_candidates else 0,
         )
         try:
@@ -1148,18 +1519,22 @@ def _cmd_analyze_any(ns) -> int:
             lift_note = {"error": str(exc)}
     layering["l2_lift"] = lift_note
 
-    # ---- L1 refusal ----
-    refusal = decide_refusal(
-        packing_strength=packing.strength,
-        vm_region_ratio=0.0,
-        iat_recoverable=True,
-        decoy_suspected=False,
-        packing_family=packing.family,
-    )
+    # ---- L1 refusal (never refuse runtime containers we natively unpack/analyze!) ----
+    refusal = None
+    if not bypass_packing_refusal:
+        refusal = decide_refusal(
+            packing_strength=packing.strength,
+            vm_region_ratio=0.0,
+            iat_recoverable=True,
+            decoy_suspected=False,
+            packing_family=packing.family,
+        )
     refusal_dict = refusal.as_dict() if refusal else None
 
     layering["l3_analyze"] = {
         "family": profile.family,
+        "runtime_lane": runtime_lane,
+        "runtime_analysis": runtime_analysis,
         "refusal": refusal_dict,
         "children_routed": len(route_children),
         "blob_facts": blob_facts.as_dict() if blob_facts else None,
@@ -1168,25 +1543,29 @@ def _cmd_analyze_any(ns) -> int:
     out = {
         "binary": str(binary),
         "profile": profile.as_dict(),
+        "runtime_lane": runtime_lane,
+        "runtime_analysis": runtime_analysis,
         "layering": layering,
         "children": route_children,
         "refusal": refusal_dict,
     }
 
     if ns.json:
-        print(json.dumps(out, indent=2, default=str))
+        print(json.dumps(out, indent=2, default=_safe_json_default))
     else:
         print(f"[L0] family={profile.family} variant={profile.variant or '-'} "
-              f"confidence={profile.confidence:.2f} container={profile.container}")
+              f"confidence={profile.confidence:.2f} container={profile.container} lane={runtime_lane}")
         if profile.polyglot:
             print(f"[L0] polyglot interpretations: {list(profile.polyglot)}")
-        if packing.strength >= 0.5:
+        if packing.strength >= 0.5 and not bypass_packing_refusal:
             print(f"[L1] packing: strength={packing.strength:.2f} family={packing.family or 'generic'}")
         if blob_facts and blob_facts.isa_hint != "unknown":
             print(f"[L1] blob: isa={blob_facts.isa_hint} endian={blob_facts.endianness} "
                   f"margin={blob_facts.base_margin:.2f}")
         if layering.get("l1_unpack", {}).get("children"):
             print(f"[L1] unpacked {len(layering['l1_unpack']['children'])} children")
+        if runtime_analysis:
+            print(f"[L2] runtime lane={runtime_lane} ({runtime_analysis.get('recommended_command', '')})")
         if lift_note and "error" not in lift_note:
             print(f"[L2] lifter: {lift_note['provenance']} (ops={lift_note['ops']}, "
                   f"conf={lift_note['confidence']:.2f})")
@@ -2329,6 +2708,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Engagement/ticket/authorization reference recorded in report metadata.",
     )
     s.add_argument("--output", help="Write the complete JSON report to this path.")
+    s.add_argument(
+        "--export-source",
+        default=None,
+        help="Persist decompiled .java files, USER_CLASSES_INDEX.json, and native triage output to this directory.",
+    )
+    s.add_argument(
+        "--allow-native-triage",
+        action="store_true",
+        help="Allow lightweight Ghidra/JNI triage of small app-owned native .so libraries without an enterprise ownership manifest.",
+    )
+    s.add_argument(
+        "--strict-dex-roundtrip", "--dex-semantic-roundtrip",
+        dest="strict_dex_roundtrip",
+        action="store_true",
+        help="Opt in to full 3x apktool DEX semantic round-trip verification (default: off).",
+    )
+    s.add_argument("--json", action="store_true", help="Emit JSON output (default when --output is omitted).")
     s.add_argument("--native-ownership-manifest", help="Required before native-code analysis may launch.")
     s.add_argument("--native-universe", help="Required before native-code analysis may launch.")
     s.add_argument("--native-lane-epoch-id", default="", help="Required before native-code analysis may launch.")
@@ -2381,14 +2777,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sandbox", action="store_true", help="Run the parse in a no-network bwrap sandbox.")
     s.add_argument("--no-timeout", action="store_true",
                    help="Let engine analysis finish naturally without a subprocess time limit.")
+    _add_ghidra_scope_args(s)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=_cmd_analyze)
 
     s = sub.add_parser("analyze-any",
-                       help="Format-agnostic pipeline: detect → unpack → lift → analyze → optional agent loop.")
+                       help="Format-agnostic pipeline: detect -> unpack -> lift -> runtime-route -> analyze.")
     s.add_argument("binary")
     s.add_argument("--recursive", action="store_true",
-                   help="Recursively unpack containers before analysis (APK/IPA/firmware v1 cap)")
+                   help="Recursively unpack containers before analysis (APK/IPA/CAB/PE-bundle)")
+    s.add_argument("--out", default=None,
+                   help="Optional output directory for unpacked container/runtime artifacts.")
     s.add_argument("--engine", default=None,
                    help="Explicit RE engine override (ida, ghidra); default: FormatProfile hint.")
     s.add_argument("--json", action="store_true")
@@ -2398,6 +2797,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("binary")
     s.add_argument("function")
     _add_engine_arg(s)
+    _add_ghidra_scope_args(s)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=_cmd_decompile)
 
@@ -2436,7 +2836,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-timeout", action="store_true",
                    help="Let engine analysis finish naturally without a subprocess time limit.")
     s.add_argument("--signature-db", help="Path to a library signature DB JSON.")
-    s.add_argument("--isa", help="Use a custom ISA processor (e.g. solana-bpf, evm) instead of IDA/Ghidra.")
+    s.add_argument("--isa", help="Use a custom ISA processor (e.g. solana-bpf, evm, wasm, pyc) instead of IDA/Ghidra.")
+    _add_ghidra_scope_args(s)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=_cmd_sota_analyze)
 
@@ -2538,6 +2939,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--output-dir", help="Override output directory.")
     s.add_argument("--stages", help="Comma-separated stage list to run.")
     s.add_argument("--log-level", default="INFO")
+    _add_ghidra_scope_args(s)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=_cmd_sota_batch)
 
@@ -2558,6 +2960,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--output-dir", help="Override output directory.")
     s.add_argument("--stages", help="Comma-separated stage list to run.")
     s.add_argument("--log-level", default="INFO")
+    _add_ghidra_scope_args(s)
     s.add_argument("--json", action="store_true")
     s.add_argument("--no-ai", action="store_true",
                    help="Stop after deterministic RE artifacts; do not start AI workers.")
@@ -2893,6 +3296,48 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Do not materialize 'b' (DLL/data) members.")
     s.set_defaults(func=_cmd_pyinstaller_extract)
 
+    s = sub.add_parser(
+        "dotnet-unpack",
+        help="Unpack a .NET 5-9 single-file BundleHeader executable and/or parse ECMA-335 CLR metadata without execution.",
+    )
+    s.add_argument("binary", help="Path to .NET single-file PE or classic CLR PE/DLL.")
+    s.add_argument("--out", default=None, help="Output directory (default: <binary>.dotnet next to the binary).")
+    s.add_argument("--extract-runtime", action="store_true",
+                   help="Also materialize System.*/Microsoft.* runtime assemblies from the bundle.")
+    s.add_argument("--no-ilspy", action="store_true",
+                   help="Skip invoking external ilspycmd/monodis even if installed on PATH.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.set_defaults(func=_cmd_dotnet_unpack)
+
+    s = sub.add_parser(
+        "pyc-decompile",
+        help="Safely disassemble and lift a CPython 3.7-3.13 .pyc file to clean Python pseudocode (no marshal.loads execution).",
+    )
+    s.add_argument("binary", help="Path to a CPython .pyc file.")
+    s.add_argument("--out", default=None, help="Optional output directory for .lifted.py, .disasm.txt, and JSON report.")
+    s.add_argument("--disasm-only", action="store_true", help="Print disassembly instead of lifted Python pseudocode.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.set_defaults(func=_cmd_pyc_decompile)
+
+    s = sub.add_parser(
+        "go-summary",
+        help="Summarize Go user packages, .rodata crypto/string constants, and selective Ghidra target addresses.",
+    )
+    s.add_argument("binary", help="Path to a Go ELF/PE binary.")
+    s.add_argument("--out", default=None, help="Optional output directory for GO_SUMMARY.json, GO_SUMMARY.md, and ghidra_targets.txt.")
+    s.add_argument("--max-targets", type=int, default=25, help="Max recommended selective Ghidra targets (default: 25).")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.set_defaults(func=_cmd_go_summary)
+
+    s = sub.add_parser(
+        "flutter-inspect",
+        help="Inspect a Flutter APK or Dart AOT libapp.so snapshot (wires to src.analysis.flutter_dart_aot).",
+    )
+    s.add_argument("binary", help="Path to a Flutter APK or Dart AOT libapp.so shared library.")
+    s.add_argument("--out", default=None, help="Optional output directory for FLUTTER_INSPECT.json and summary.")
+    s.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    s.set_defaults(func=_cmd_flutter_inspect)
+
     return p
 
 
@@ -3085,7 +3530,7 @@ def _cmd_hardened_triage(ns) -> int:
         ),
     }
     if ns.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, default=_safe_json_default))
     else:
         # Human output: verdict first, one screen.
         lang = profile.get("language") or "unknown"
@@ -3179,7 +3624,7 @@ def _cmd_pyinstaller_extract(ns) -> int:
               file=sys.stderr)
         return 2
     if ns.json:
-        print(json.dumps(report.as_dict(), indent=2))
+        print(json.dumps(report.as_dict(), indent=2, default=_safe_json_default))
     else:
         if not report.is_pyinstaller:
             print(f"{bp.name}: not a PyInstaller archive")
@@ -3197,6 +3642,10 @@ def _cmd_pyinstaller_extract(ns) -> int:
             f"  extracted: {len(ok)} member(s) ok, {len(quarantined)} binaries "
             "quarantined (data, never executed)"
         )
+        if report.pyz_members:
+            ok_pyz = [m for m in report.pyz_members if m.get("status") == "ok"]
+            user_pyz = [m for m in ok_pyz if not m.get("is_stdlib")]
+            print(f"  pyz modules: {len(ok_pyz)} extracted ({len(user_pyz)} non-stdlib/user)")
         for m in report.members:
             if m.name == report.main_script and m.status == "ok":
                 print(f"  main script pyc: {m.path}")
@@ -3205,6 +3654,156 @@ def _cmd_pyinstaller_extract(ns) -> int:
         out_dir = ns.out or str(bp.parent / f"{bp.name}.pyinst")
         print(f"  manifest: {out_dir}/PYINSTALLER_MANIFEST.json")
     return 0 if report.is_pyinstaller else 1
+
+
+def _cmd_dotnet_unpack(ns) -> int:
+    """Unpack .NET 5-9 single-file bundles and/or parse ECMA-335 CLR metadata."""
+    from .analysis.dotnet_singlefile import unpack_dotnet_singlefile
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: binary not found: {bp}", file=sys.stderr)
+        return 2
+    try:
+        result = unpack_dotnet_singlefile(
+            bp,
+            out_dir=ns.out,
+            extract_runtime=bool(getattr(ns, "extract_runtime", False)),
+            run_ilspy=not bool(getattr(ns, "no_ilspy", False)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: dotnet-unpack failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    if ns.json:
+        print(json.dumps(result, indent=2, default=_safe_json_default))
+    else:
+        summary = result.get("summary_markdown") or ""
+        if summary:
+            print(summary, end="")
+        else:
+            print(f"{bp.name}: not a .NET single-file bundle or CLR assembly")
+    ok = bool(result.get("is_dotnet_singlefile") or result.get("is_clr"))
+    return 0 if ok else 1
+
+
+def _cmd_pyc_decompile(ns) -> int:
+    """Safely disassemble and lift a CPython 3.7-3.13 .pyc file without execution."""
+    from .processors.pyc import disassemble_pyc_to_clean_python
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: .pyc file not found: {bp}", file=sys.stderr)
+        return 2
+    result = disassemble_pyc_to_clean_python(bp)
+    if getattr(ns, "out", None) and result.get("ok"):
+        out_dir = Path(ns.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"{bp.stem}.lifted.py").write_text(
+            result.get("pseudocode", ""), encoding="utf-8"
+        )
+        (out_dir / f"{bp.stem}.disasm.txt").write_text(
+            result.get("disassembly_text", ""), encoding="utf-8"
+        )
+        (out_dir / f"{bp.stem}.pyc_report.json").write_text(
+            json.dumps(result, indent=2, default=_safe_json_default), encoding="utf-8"
+        )
+        result["out_dir"] = str(out_dir)
+    if ns.json:
+        print(json.dumps(result, indent=2, default=_safe_json_default))
+    else:
+        if not result.get("ok"):
+            print(f"error: {result.get('error', 'failed to parse .pyc')}", file=sys.stderr)
+            return 1
+        if getattr(ns, "disasm_only", False):
+            print(result.get("disassembly_text", ""), end="")
+        else:
+            print(result.get("pseudocode", ""), end="")
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_go_summary(ns) -> int:
+    """Summarize Go user functions, .rodata crypto/string constants, and Ghidra targets."""
+    from .analysis.go_summary import summarize_go_binary
+
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: binary not found: {bp}", file=sys.stderr)
+        return 2
+    result = summarize_go_binary(bp, max_targets=int(getattr(ns, "max_targets", 25)))
+    if getattr(ns, "out", None) and result.get("is_go_binary"):
+        out_dir = Path(ns.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "GO_SUMMARY.json").write_text(
+            json.dumps(result, indent=2, default=_safe_json_default), encoding="utf-8"
+        )
+        (out_dir / "GO_SUMMARY.md").write_text(
+            result.get("summary_markdown", ""), encoding="utf-8"
+        )
+        (out_dir / "ghidra_targets.txt").write_text(
+            ",".join(result.get("target_functions", [])) + "\n", encoding="utf-8"
+        )
+        result["out_dir"] = str(out_dir)
+    if ns.json:
+        print(json.dumps(result, indent=2, default=_safe_json_default))
+    else:
+        print(result.get("summary_markdown", ""), end="")
+    return 0 if result.get("is_go_binary") else 1
+
+
+def _cmd_flutter_inspect(ns) -> int:
+    """Inspect a Flutter APK or Dart AOT libapp.so via lazy-imported flutter_dart_aot."""
+    bp = Path(ns.binary).expanduser().resolve()
+    if not bp.is_file():
+        print(f"error: target not found: {bp}", file=sys.stderr)
+        return 2
+    try:
+        from .analysis import flutter_dart_aot as _fda
+    except ImportError as exc:
+        err_payload = {
+            "ok": False,
+            "target": str(bp),
+            "error": f"flutter_dart_aot module is not available yet: {exc}",
+        }
+        if ns.json:
+            print(json.dumps(err_payload, indent=2, default=_safe_json_default))
+        else:
+            print(f"error: {err_payload['error']}", file=sys.stderr)
+        return 1
+
+    head = bp.read_bytes()[:4]
+    is_apk = head == b"PK\x03\x04" or bp.suffix.lower() == ".apk"
+    try:
+        result = _fda.inspect_flutter_apk(bp) if is_apk else _fda.inspect_dart_aot_so(bp)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: flutter-inspect failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    payload = result if isinstance(result, dict) else {"result": result}
+    if getattr(ns, "out", None):
+        out_dir = Path(ns.out).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "FLUTTER_INSPECT.json").write_text(
+            json.dumps(payload, indent=2, default=_safe_json_default), encoding="utf-8"
+        )
+        if isinstance(payload.get("summary_markdown"), str):
+            (out_dir / "FLUTTER_SUMMARY.md").write_text(
+                payload["summary_markdown"], encoding="utf-8"
+            )
+        payload = {**payload, "out_dir": str(out_dir)}
+    if ns.json:
+        print(json.dumps(payload, indent=2, default=_safe_json_default))
+    else:
+        if isinstance(payload.get("summary_markdown"), str):
+            print(payload["summary_markdown"], end="")
+        else:
+            print(json.dumps(payload, indent=2, default=_safe_json_default))
+    detected = bool(
+        payload.get("is_flutter")
+        or payload.get("is_dart_aot")
+        or payload.get("ok")
+        or payload.get("snapshot_hash")
+    )
+    return 0 if detected else 1
 
 
 def _cmd_web(ns) -> int:
