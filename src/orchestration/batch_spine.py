@@ -16,6 +16,7 @@ entry point works for both the IDA and Ghidra backends.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -184,6 +185,11 @@ class BatchJobSpec:
     output_dir: str | None = None
     stages: list[str] = field(default_factory=lambda: list(DEFAULT_STAGES))
     tags: dict[str, str] = field(default_factory=dict)
+    processor: str | None = None
+    loader: str | None = None
+    loader_args: list[str] | None = None
+    base_addr: str | int | None = None
+    target_functions: list[str] | None = None
 
     def __post_init__(self) -> None:
         if self.engine not in {"ida", "ghidra"}:
@@ -594,6 +600,26 @@ class BatchSpine:
         except Exception:  # noqa: BLE001
             solana_target = False
 
+        analyze_extra_raw = {
+            k: v
+            for k, v in (
+                ("processor", spec.processor),
+                ("loader", spec.loader),
+                ("loader_args", spec.loader_args),
+                ("base_addr", spec.base_addr),
+                ("target_functions", spec.target_functions),
+            )
+            if v is not None
+        }
+        try:
+            _analyze_params = inspect.signature(self._engine.analyze).parameters
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _analyze_params.values()):
+                analyze_extra = analyze_extra_raw
+            else:
+                analyze_extra = {k: v for k, v in analyze_extra_raw.items() if k in _analyze_params}
+        except (TypeError, ValueError):
+            analyze_extra = {}
+
         if solana_target:
             try:
                 from ..solana.fusion import (
@@ -640,6 +666,7 @@ class BatchSpine:
                     decompile=True,
                     max_functions=spec.max_functions,
                     force=spec.force,
+                    **analyze_extra,
                 )
         else:
             self._engine_analysis = self._engine.analyze(
@@ -647,6 +674,7 @@ class BatchSpine:
                 decompile=True,
                 max_functions=spec.max_functions,
                 force=spec.force,
+                **analyze_extra,
             )
         if solana_target:
             try:

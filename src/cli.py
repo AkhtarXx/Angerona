@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib
 import json
 import os
 import sqlite3
@@ -108,6 +109,7 @@ def _build_ghidra_analyze_kwargs(ns) -> dict:
             base_str = hex(int(base_str, 0))
         except ValueError:
             pass
+        extra["base_addr"] = base_str
         extra["loader_args"] = ["-loader-baseAddr", base_str]
     if functions_raw:
         targets = [item.strip() for item in str(functions_raw).split(",") if item.strip()]
@@ -1361,7 +1363,7 @@ def _cmd_analyze_any(ns) -> int:
         bypass_packing_refusal = True
         flutter_info: dict = {"available": False}
         try:
-            from .analysis import flutter_dart_aot as _fda
+            _fda = importlib.import_module("src.analysis.flutter_dart_aot")
             flutter_info = {"available": True, **(_fda.inspect_flutter_apk(binary) or {})}
         except ImportError:
             flutter_info = {"available": False, "note": "flutter_dart_aot module not installed"}
@@ -1457,7 +1459,7 @@ def _cmd_analyze_any(ns) -> int:
         bypass_packing_refusal = True
         dart_info: dict = {"lane": "flutter-dart-aot"}
         try:
-            from .analysis import flutter_dart_aot as _fda
+            _fda = importlib.import_module("src.analysis.flutter_dart_aot")
             dart_info.update(_fda.inspect_dart_aot_so(binary) or {})
         except ImportError:
             dart_info["note"] = "Dart AOT snapshot markers detected; run flutter-inspect when available"
@@ -3757,7 +3759,7 @@ def _cmd_flutter_inspect(ns) -> int:
         print(f"error: target not found: {bp}", file=sys.stderr)
         return 2
     try:
-        from .analysis import flutter_dart_aot as _fda
+        _fda = importlib.import_module("src.analysis.flutter_dart_aot")
     except ImportError as exc:
         err_payload = {
             "ok": False,
@@ -3802,6 +3804,7 @@ def _cmd_flutter_inspect(ns) -> int:
         or payload.get("is_dart_aot")
         or payload.get("ok")
         or payload.get("snapshot_hash")
+        or payload.get("snapshot_version_hash")
     )
     return 0 if detected else 1
 
