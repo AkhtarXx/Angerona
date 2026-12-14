@@ -69,9 +69,19 @@ _DECOMPILER_WARNING_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _IDA_BANNER_LINE_RE = re.compile(r"^\s*//-+\s*\([0-9A-Fa-f]+\)\s*-+\s*$")
+_CANARY_REF_EXPR = (
+    r"(?:(?:\*\s*\([^()\n]*\)\s*\(\s*(?:in_[FG]S_OFFSET)\s*\+\s*0x28\s*\))|"
+    r"(?:__read[fg]sqword\s*\(\s*0x28u?\s*\)))"
+)
+_CANARY_INIT_ASSIGN_RE = re.compile(
+    rf"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^()\n]*\)\s*)?{_CANARY_REF_EXPR}\s*;\s*$"
+)
+_CANARY_OFFSET_DECL_RE = re.compile(
+    r"^\s*(?:unsigned\s+)?(?:long|longlong|ulonglong|int64_t|uint64_t|__int64)\s+(in_[FG]S_OFFSET)\s*;\s*$"
+)
 _CANARY_INIT_RE = re.compile(
-    r"^\s*(?:.*(?:in_FS_OFFSET|__readfsqword|__readgsqword)\s*(?:\+\s*0x28|\(\s*0x28u?\s*\)).*|"
-    r"(?:unsigned\s+)?(?:long|int64_t|uint64_t|__int64)\s+in_[FG]S_OFFSET)\s*;\s*$"
+    r"^\s*(?:.*(?:in_FS_OFFSET|in_GS_OFFSET|__readfsqword|__readgsqword)\s*(?:\+\s*0x28|\(\s*0x28u?\s*\)).*|"
+    r"(?:unsigned\s+)?(?:long|longlong|ulonglong|int64_t|uint64_t|__int64)\s+in_[FG]S_OFFSET)\s*;\s*$"
 )
 _CANARY_CHECK_BLOCK_RE = re.compile(
     r"if\s*\([^\n]*(?:in_FS_OFFSET|in_GS_OFFSET|__readfsqword|__readgsqword)[^\n]*\)\s*\{?\s*"
@@ -79,22 +89,135 @@ _CANARY_CHECK_BLOCK_RE = re.compile(
     re.S,
 )
 _STACK_CHK_LINE_RE = re.compile(r"^\s*(?:/\*.*?\*/\s*)?__stack_chk_fail\s*\(\s*\)\s*;\s*$")
+
+# MSVC GS stack-cookie boilerplate (e.g. `local_10 = DAT_140016040 ^ (ulonglong)auStackY_68;`)
+_MSVC_COOKIE_INIT_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?:DAT_[0-9A-Fa-f]+|__security_cookie)\s*\^\s*"
+    r"(?:\([^()\n]*\)\s*)?&?(auStackY_[0-9A-Fa-f]+|auStack_[0-9A-Fa-f]+|stack0x[0-9A-Fa-f]+)\s*;\s*$"
+)
+_MSVC_COOKIE_CHECK_RE = re.compile(
+    r"^\s*(?:/\*[\s\S]*?\*/\s*)?__security_check_cookie\s*\([^;\n]*\)\s*;\s*$"
+)
+_SIMPLE_LOCAL_DECL_RE = re.compile(
+    r"^\s*(?:const\s+|volatile\s+|unsigned\s+|signed\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_:<>,\s\*]*?)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"(?:\s*\[\s*\d+\s*\])?\s*;\s*$"
+)
 _REDUNDANT_CAST_RE = re.compile(
     r"\(\s*(int|uint|long|ulong|char|byte|short|uint32_t|int32_t|uint64_t|int64_t|size_t)\s*\)\s*\(\s*\1\s*\)"
 )
 _NOOP_STMT_RE = re.compile(r"^\s*\(\s*void\s*\)\s*0\s*;\s*$")
+
+# C++ STL template-noise normalization patterns (Ghidra/GCC/MSVC)
+_STL_TYPE_SUBS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"(?:std::__cxx11::|std::)?basic_string<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>\s*,\s*_?(?:struct_|class_)?std::allocator<\s*char\s*>_?\s*>"
+        ),
+        "std::string",
+    ),
+    (
+        re.compile(
+            r"(?:std::__cxx11::|std::)?basic_string<\s*wchar_t\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*wchar_t\s*>\s*,\s*_?(?:struct_|class_)?std::allocator<\s*wchar_t\s*>_?\s*>"
+        ),
+        "std::wstring",
+    ),
+    (re.compile(r"\bstd::__cxx11::string\b"), "std::string"),
+    (
+        re.compile(
+            r"(?:std::)?basic_stringstream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>\s*,\s*_?(?:struct_|class_)?std::allocator<\s*char\s*>_?\s*>"
+        ),
+        "std::stringstream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_istringstream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>\s*,\s*_?(?:struct_|class_)?std::allocator<\s*char\s*>_?\s*>"
+        ),
+        "std::istringstream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_ostringstream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>\s*,\s*_?(?:struct_|class_)?std::allocator<\s*char\s*>_?\s*>"
+        ),
+        "std::ostringstream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_ostream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::ostream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_istream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::istream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_iostream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::iostream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_ios<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::ios",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_ifstream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::ifstream",
+    ),
+    (
+        re.compile(
+            r"(?:std::)?basic_ofstream<\s*char\s*,\s*_?(?:struct_|class_)?std::char_traits<\s*char\s*>_?\s*>"
+        ),
+        "std::ofstream",
+    ),
+    (re.compile(r"\bstd::string::basic_string<[^>]*>"), "std::string::string"),
+]
+_STL_ALLOCATOR_DECL_RE = re.compile(
+    r"^\s*(?:std::)?allocator<[^>;\n]+>\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$"
+)
+_STL_ALLOCATOR_CALL_RE = re.compile(
+    r"^\s*(?:std::)?allocator<[^>;\n]+>::~?allocator\s*\([^;\n]*\)\s*;\s*$"
+)
 
 # Decompiler artifact identifier patterns (Ghidra + IDA Pro)
 _ARTIFACT_IDENT_RE = re.compile(
     r"^(?:FUN_[0-9A-Fa-f]+|sub_[0-9A-Fa-f]+|DAT_[0-9A-Fa-f]+|PTR_[0-9A-Fa-f]+|"
     r"LAB_[0-9A-Fa-f]+|loc_[0-9A-Fa-f]+|unk_[0-9A-Fa-f]+|byte_[0-9A-Fa-f]+|"
     r"dword_[0-9A-Fa-f]+|qword_[0-9A-Fa-f]+|off_[0-9A-Fa-f]+|"
-    r"param_\d+|local_[0-9A-Fa-f]+|extraout_\w+|in_[A-Z0-9_]+|"
-    r"[iuclpbdfsu]Var\d+|auStack_\w+|abStack_\w+|acStack_\w+|"
+    r"param_\d+|local_[0-9A-Fa-f]+|local_res\w+|extraout_\w+|unaff_\w+|in_[A-Z0-9_]+|"
+    r"(?:p+[a-zA-Z]{0,3}|[iuclpbdfsuABDHF])Var\d+|"
+    r"auStackY?_\w+|abStackY?_\w+|acStackY?_\w+|stack0x[0-9A-Fa-f]+|"
     r"undefined\d*|ulonglong|longlong|uint|ushort|uchar|byte|"
     r"CONCAT\d+|SUB\d+|ZEXT\d+|SEXT\d+|CARRY\d+|SBORROW\d+|"
     r"__int64|__int32|__int16|__int8|_BYTE|_WORD|_DWORD|_QWORD|"
     r"v\d+|a\d+|result)$"
+)
+
+# Standard C++ STL / template boilerplate tokens that should neither be penalized
+# as decompiler artifacts nor inflate user meaningful-identifier ratios.
+_STL_NEUTRAL_IDENTS = frozenset({
+    "std", "__cxx11", "__detail", "__gnu_cxx", "__new_allocator",
+    "basic_string", "basic_ostream", "basic_istream", "basic_iostream",
+    "basic_ios", "basic_stringstream", "basic_istringstream", "basic_ostringstream",
+    "basic_ifstream", "basic_ofstream", "char_traits", "allocator",
+    "_std", "string", "wstring", "ostream", "istream", "iostream", "ios",
+    "unordered_map", "vector", "pair", "tuple", "operator",
+    "_Hashtable", "_Hash_node", "_Hashtable_base", "_Hash_code_base",
+    "_Hashtable_alloc", "_Hashtable_traits", "_Select1st",
+    "_Mod_range_hashing", "_Default_ranged_hash", "_Prime_rehash_policy",
+})
+
+_RAW_STL_TEMPLATE_NOISE_RE = re.compile(
+    r"\b(?:basic_string|basic_ostream|basic_istream|basic_ios|basic_stringstream|"
+    r"_Hashtable|_Hash_node|unordered_map|allocator)<[^>;\n]*(?:,_|_>)[^>;\n]*>"
 )
 
 _UGLY_PTR_CAST_RE = re.compile(
@@ -182,15 +305,449 @@ def _collapse_spaces_outside_strings(line: str) -> str:
     return indent + "".join(out)
 
 
+def _brace_balance_stats(code: str) -> tuple[int, int, bool]:
+    """Return ``(open_braces, close_braces, never_negative)`` ignoring comments & literals."""
+    opens = 0
+    closes = 0
+    depth = 0
+    never_neg = True
+    i = 0
+    n = len(code)
+    in_str: str | None = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+            i += 1
+            continue
+        if in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_cmt = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_blk_cmt = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            opens += 1
+            depth += 1
+        elif ch == "}":
+            closes += 1
+            depth -= 1
+            if depth < 0:
+                never_neg = False
+        i += 1
+    return opens, closes, never_neg
+
+
+def _find_matching_delim(text: str, start_idx: int, open_ch: str, close_ch: str) -> int:
+    """Find matching closing delimiter index starting at ``start_idx``, skipping literals/comments."""
+    if start_idx >= len(text) or text[start_idx] != open_ch:
+        return -1
+    depth = 0
+    i = start_idx
+    n = len(text)
+    in_str: str | None = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+            i += 1
+            continue
+        if in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_cmt = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_blk_cmt = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _skip_ws_and_comments(text: str, idx: int) -> int:
+    """Advance ``idx`` past whitespace and C/C++ comments."""
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        nxt = text[idx + 1] if idx + 1 < n else ""
+        if ch in " \t\r\n":
+            idx += 1
+        elif ch == "/" and nxt == "/":
+            nl = text.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+        elif ch == "/" and nxt == "*":
+            end = text.find("*/", idx + 2)
+            idx = n if end == -1 else end + 2
+        else:
+            break
+    return idx
+
+
+def _match_stack_chk_fail_stmt(text: str, idx: int) -> int:
+    """If ``text[idx:]`` starts with ``__stack_chk_fail();`` (optionally braced), return end index else -1."""
+    pos = _skip_ws_and_comments(text, idx)
+    if pos >= len(text):
+        return -1
+    if text[pos] == "{":
+        close = _find_matching_delim(text, pos, "{", "}")
+        if close == -1:
+            return -1
+        inner = text[pos + 1 : close]
+        inner_clean = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", inner).strip()
+        if re.fullmatch(r"__stack_chk_fail\s*\(\s*\)\s*;", inner_clean):
+            return close + 1
+        return -1
+    m = re.match(r"__stack_chk_fail\s*\(\s*\)\s*;", text[pos:])
+    if m:
+        return pos + m.end()
+    return -1
+
+
+def _strip_gcc_canaries_balanced(code: str) -> tuple[str, int]:
+    """Safely unwrap/remove GCC/Clang stack-canary checks without unbalancing braces.
+
+    Handles both normal (`if (local != *(in_FS_OFFSET+0x28)) { __stack_chk_fail(); }`)
+    and GCC inverted epilogues (`if (local == *(in_FS_OFFSET+0x28)) { return ...; } __stack_chk_fail();`
+    and `if (local == ...) { return ...; } else { __stack_chk_fail(); }`).
+    Only removes `in_FS_OFFSET` / canary init & declarations when no remaining
+    references exist anywhere in the function.
+    """
+    text = code
+    removed = 0
+    if not any(tok in text for tok in ("in_FS_OFFSET", "in_GS_OFFSET", "__readfsqword", "__readgsqword", "__stack_chk_fail")):
+        return text, 0
+
+    orig_o, orig_c, orig_ok = _brace_balance_stats(text)
+    canary_pat = re.compile(r"\bif\s*\(")
+    canary_marker_re = re.compile(r"(?:in_[FG]S_OFFSET\s*\+\s*0x28|__read[fg]sqword\s*\(\s*0x28u?\s*\))")
+
+    # Iterative balanced scan so multiple canary epilogues in one function are all unwrapped cleanly
+    search_pos = 0
+    while search_pos < len(text):
+        m = canary_pat.search(text, search_pos)
+        if not m:
+            break
+        open_paren = m.end() - 1
+        close_paren = _find_matching_delim(text, open_paren, "(", ")")
+        if close_paren == -1:
+            search_pos = m.end()
+            continue
+        cond = text[open_paren + 1 : close_paren]
+        if not canary_marker_re.search(cond):
+            search_pos = close_paren + 1
+            continue
+
+        body_start = _skip_ws_and_comments(text, close_paren + 1)
+        if body_start >= len(text):
+            break
+
+        # Case 1: Normal check `if (... != canary) { __stack_chk_fail(); }` or unbraced
+        fail_end = _match_stack_chk_fail_stmt(text, body_start)
+        if fail_end != -1 and "!=" in cond:
+            # Also check if there's an `else { <real_body> }` attached to `if (local != canary) { __stack_chk_fail(); }`
+            after = _skip_ws_and_comments(text, fail_end)
+            replacement = ""
+            span_end = fail_end
+            if re.match(r"else\b", text[after:]):
+                else_body_start = _skip_ws_and_comments(text, after + 4)
+                if else_body_start < len(text) and text[else_body_start] == "{":
+                    else_close = _find_matching_delim(text, else_body_start, "{", "}")
+                    if else_close != -1:
+                        replacement = text[else_body_start + 1 : else_close].strip("\r\n")
+                        span_end = else_close + 1
+            text = text[: m.start()] + replacement + text[span_end:]
+            removed += 1
+            search_pos = m.start() + len(replacement)
+            continue
+
+        # Case 2: Inverted GCC epilogue:
+        #   if (local == *(long *)(in_FS_OFFSET + 0x28)) {
+        #       <safe body>
+        #   } [else] __stack_chk_fail();
+        if "==" in cond and text[body_start] == "{":
+            body_close = _find_matching_delim(text, body_start, "{", "}")
+            if body_close != -1:
+                inner = text[body_start + 1 : body_close]
+                if "__stack_chk_fail" not in inner:
+                    after_body = _skip_ws_and_comments(text, body_close + 1)
+                    if re.match(r"else\b", text[after_body:]):
+                        fail_after_else = _match_stack_chk_fail_stmt(text, after_body + 4)
+                    else:
+                        fail_after_else = _match_stack_chk_fail_stmt(text, after_body)
+                    if fail_after_else != -1:
+                        unwrapped = inner.strip("\r\n")
+                        text = text[: m.start()] + unwrapped + text[fail_after_else:]
+                        removed += 1
+                        search_pos = m.start() + len(unwrapped)
+                        continue
+        # Case 3: Unbraced inverted check: `if (local == *(in_FS_OFFSET+0x28)) return ...; __stack_chk_fail();`
+        if "==" in cond and text[body_start] != "{":
+            semi = text.find(";", body_start)
+            if semi != -1:
+                stmt = text[body_start : semi + 1]
+                if "{" not in stmt and "}" not in stmt and "__stack_chk_fail" not in stmt:
+                    after_stmt = _skip_ws_and_comments(text, semi + 1)
+                    if re.match(r"else\b", text[after_stmt:]):
+                        fail_after = _match_stack_chk_fail_stmt(text, after_stmt + 4)
+                    else:
+                        fail_after = _match_stack_chk_fail_stmt(text, after_stmt)
+                    if fail_after != -1:
+                        text = text[: m.start()] + stmt + text[fail_after:]
+                        removed += 1
+                        search_pos = m.start() + len(stmt)
+                        continue
+
+        search_pos = close_paren + 1
+
+    # Remove canary prologue assignments (`local_XX = *(long *)(in_FS_OFFSET + 0x28);`)
+    # ONLY if `local_XX` is no longer referenced anywhere else outside its own declaration!
+    lines = text.splitlines()
+    candidate_canary_vars: set[str] = set()
+    kept_lines: list[str] = []
+    for ln in lines:
+        m_init = _CANARY_INIT_ASSIGN_RE.match(ln)
+        if m_init:
+            var_name = m_init.group(1)
+            # Check remaining uses in all OTHER lines (excluding simple declaration of var_name)
+            other_uses = 0
+            var_re = re.compile(rf"\b{re.escape(var_name)}\b")
+            for other in lines:
+                if other is ln:
+                    continue
+                m_decl = _SIMPLE_LOCAL_DECL_RE.match(other)
+                if m_decl and m_decl.group(1) == var_name:
+                    continue
+                if var_re.search(other):
+                    other_uses += 1
+                    break
+            if other_uses == 0:
+                candidate_canary_vars.add(var_name)
+                removed += 1
+                continue
+        kept_lines.append(ln)
+
+    # Remove declarations of dead canary vars AND `in_FS_OFFSET`/`in_GS_OFFSET` ONLY if unreferenced!
+    joined_body = "\n".join(kept_lines)
+    final_lines: list[str] = []
+    for ln in kept_lines:
+        m_off = _CANARY_OFFSET_DECL_RE.match(ln)
+        if m_off:
+            off_sym = m_off.group(1)
+            # Keep declaration if ANY other line still references in_FS_OFFSET/in_GS_OFFSET!
+            still_used = any(
+                (other is not ln) and re.search(rf"\b{re.escape(off_sym)}\b", other)
+                for other in kept_lines
+            )
+            if not still_used:
+                removed += 1
+                continue
+        m_decl = _SIMPLE_LOCAL_DECL_RE.match(ln)
+        if m_decl and m_decl.group(1) in candidate_canary_vars:
+            var_name = m_decl.group(1)
+            still_used = any(
+                (other is not ln) and re.search(rf"\b{re.escape(var_name)}\b", other)
+                for other in kept_lines
+            )
+            if not still_used:
+                continue
+        final_lines.append(ln)
+
+    out = "\n".join(final_lines)
+    new_o, new_c, new_ok = _brace_balance_stats(out)
+    if orig_o == orig_c and orig_ok and (new_o != new_c or not new_ok):
+        return code, 0
+    return out, removed
+
+
+def _strip_msvc_gs_cookies(code: str) -> tuple[str, int]:
+    """Deterministically strip MSVC `/GS` stack-cookie init/check boilerplate."""
+    if not any(tok in code for tok in ("__security_check_cookie", "auStackY_", "auStack_", "__security_cookie")):
+        return code, 0
+
+    lines = code.splitlines()
+    removed = 0
+    cookie_vars: set[str] = set()
+    stack_arrays: set[str] = set()
+    pass1: list[str] = []
+
+    for ln in lines:
+        if _MSVC_COOKIE_CHECK_RE.match(ln):
+            removed += 1
+            continue
+        m_init = _MSVC_COOKIE_INIT_RE.match(ln)
+        if m_init:
+            cookie_vars.add(m_init.group(1))
+            stack_arrays.add(m_init.group(2))
+            removed += 1
+            continue
+        pass1.append(ln)
+
+    if removed == 0:
+        return code, 0
+
+    # Also drop single-line `cookie_var = cookie_var ^ (ulonglong)auStackY_...;` epilogue recomputes
+    pass2: list[str] = []
+    for ln in pass1:
+        dropped = False
+        for arr in stack_arrays:
+            if re.match(
+                rf"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^;\n]*\^\s*(?:\([^()\n]*\)\s*)?&?{re.escape(arr)}\s*;\s*$",
+                ln,
+            ):
+                removed += 1
+                dropped = True
+                break
+        if not dropped:
+            pass2.append(ln)
+
+    # Drop dead declarations for stripped `auStackY_*` and `cookie_var` ONLY if unreferenced elsewhere
+    dead_candidates = cookie_vars | stack_arrays
+    final_lines: list[str] = []
+    for ln in pass2:
+        m_decl = _SIMPLE_LOCAL_DECL_RE.match(ln)
+        if m_decl and m_decl.group(1) in dead_candidates:
+            sym = m_decl.group(1)
+            still_used = any(
+                (other is not ln) and re.search(rf"\b{re.escape(sym)}\b", other)
+                for other in pass2
+            )
+            if not still_used:
+                continue
+        final_lines.append(ln)
+
+    return "\n".join(final_lines), removed
+
+
+def _sub_outside_strings(line: str, pattern: re.Pattern[str], repl: str) -> tuple[str, int]:
+    """Apply regex substitution only to segments outside string/char literals."""
+    parts = re.split(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')', line)
+    total = 0
+    for idx in range(0, len(parts), 2):
+        parts[idx], n = pattern.subn(repl, parts[idx])
+        total += n
+    return "".join(parts), total
+
+
+def _normalize_cpp_stl_noise(code: str) -> tuple[str, int]:
+    """Collapse verbose Ghidra/GCC/MSVC C++ STL template noise while preserving semantics."""
+    if not any(tok in code for tok in ("basic_string", "basic_ostream", "basic_istream", "basic_ios", "basic_stringstream", "basic_ifstream", "basic_ofstream", "__cxx11", "allocator<")):
+        return code, 0
+
+    changes = 0
+    lines = code.splitlines()
+    norm_lines: list[str] = []
+    alloc_vars: set[str] = set()
+
+    for ln in lines:
+        cur = ln
+        for pat, repl in _STL_TYPE_SUBS:
+            if pat.search(cur):
+                cur, n = _sub_outside_strings(cur, pat, repl)
+                changes += n
+        if _STL_ALLOCATOR_CALL_RE.match(cur):
+            changes += 1
+            continue
+        m_adecl = _STL_ALLOCATOR_DECL_RE.match(cur)
+        if m_adecl:
+            alloc_vars.add(m_adecl.group(1))
+        norm_lines.append(cur)
+
+    # Collapse redundant trailing allocator argument on std::string constructors:
+    # `std::string::string(&local_11d8, "lit", &local_11a9);` -> `std::string::string(&local_11d8, "lit");`
+    if alloc_vars:
+        joined = "\n".join(norm_lines)
+        for av in sorted(alloc_vars):
+            arg_re = re.compile(
+                rf"(std::string::string\s*\([^;]*?)\s*,\s*&{re.escape(av)}\s*\)"
+            )
+            joined, n = arg_re.subn(r"\1)", joined)
+            changes += n
+        norm_lines = joined.splitlines()
+
+        # Drop now-unused `allocator<...>` local declarations
+        final_lines: list[str] = []
+        for ln in norm_lines:
+            m_adecl = _STL_ALLOCATOR_DECL_RE.match(ln)
+            if m_adecl and m_adecl.group(1) in alloc_vars:
+                sym = m_adecl.group(1)
+                still_used = any(
+                    (other is not ln) and re.search(rf"\b{re.escape(sym)}\b", other)
+                    for other in norm_lines
+                )
+                if not still_used:
+                    changes += 1
+                    continue
+            final_lines.append(ln)
+        norm_lines = final_lines
+
+    return "\n".join(norm_lines), changes
+
+
 def deflate_decompiled_c(code: str) -> DeflateResult:
     """Apply deterministic DEFLATE-D compression to Ghidra/IDA pseudocode.
 
     Preserves 100% of executable semantics, numeric constants, string literals,
-    and variable/type widths while stripping non-semantic token overhead:
+    brace balance, and variable/type widths while stripping non-semantic overhead:
       1. Ghidra/IDA warning/banner comments
-      2. Stack-canary boilerplate (`in_FS_OFFSET + 0x28`, `__stack_chk_fail`)
-      3. Redundant identical casts `(int)(int)` and `(void)0;` no-ops
-      4. Redundant blank lines & excessive indentation/horizontal whitespace
+      2. GCC/Clang stack-canary boilerplate (both normal & inverted epilogues)
+      3. MSVC `/GS` stack-cookie boilerplate (`DAT_* ^ auStackY_*`, `__security_check_cookie`)
+      4. C++ STL template-spelling & dead `std::allocator` noise
+      5. Redundant identical casts `(int)(int)` and `(void)0;` no-ops
+      6. Redundant blank lines & excessive indentation/horizontal whitespace
     """
     orig = code or ""
     if not orig.strip():
@@ -203,14 +760,20 @@ def deflate_decompiled_c(code: str) -> DeflateResult:
             saved_pct=0.0,
         )
 
+    orig_o, orig_c, orig_ok = _brace_balance_stats(orig)
     removed_warnings = 0
     removed_canaries = 0
 
     text, n_warn = _DECOMPILER_WARNING_COMMENT_RE.subn("", orig)
     removed_warnings += n_warn
 
-    text, n_can_blk = _CANARY_CHECK_BLOCK_RE.subn("", text)
-    removed_canaries += n_can_blk
+    text, n_can_gcc = _strip_gcc_canaries_balanced(text)
+    removed_canaries += n_can_gcc
+
+    text, n_can_msvc = _strip_msvc_gs_cookies(text)
+    removed_canaries += n_can_msvc
+
+    text, _n_stl = _normalize_cpp_stl_noise(text)
 
     text = _REDUNDANT_CAST_RE.sub(r"(\1)", text)
 
@@ -219,9 +782,6 @@ def deflate_decompiled_c(code: str) -> DeflateResult:
     for raw_line in text.splitlines():
         if _IDA_BANNER_LINE_RE.match(raw_line):
             removed_warnings += 1
-            continue
-        if _CANARY_INIT_RE.match(raw_line) or _STACK_CHK_LINE_RE.match(raw_line):
-            removed_canaries += 1
             continue
         if _NOOP_STMT_RE.match(raw_line):
             continue
@@ -235,6 +795,19 @@ def deflate_decompiled_c(code: str) -> DeflateResult:
         prev_blank = False
 
     deflated = "\n".join(cleaned_lines).strip()
+
+    # Hard brace-balance invariant: never emit unbalanced braces if input was balanced
+    new_o, new_c, new_ok = _brace_balance_stats(deflated)
+    if orig_o == orig_c and orig_ok and (new_o != new_c or not new_ok):
+        safe_text, _ = _DECOMPILER_WARNING_COMMENT_RE.subn("", orig)
+        safe_lines = [
+            _collapse_spaces_outside_strings(ln)
+            for ln in safe_text.splitlines()
+            if not _IDA_BANNER_LINE_RE.match(ln)
+        ]
+        deflated = "\n".join(ln for ln in safe_lines if ln or True).strip()
+        removed_canaries = 0
+
     orig_chars = len(orig)
     new_chars = len(deflated)
     orig_toks = _est_tokens(orig)
@@ -509,6 +1082,11 @@ def compute_r2i_readability(code: str) -> R2IReport:
             elif tok in {"for", "while", "do", "switch", "if"}:
                 structured_cf += 1
             continue
+        # Standard C++ STL/operator boilerplate tokens are neither decompiler
+        # artifacts nor user-meaningful names (prevents bloated DWARF STL
+        # templates from drowning out raw `local_*` artifact counts).
+        if tok in _STL_NEUTRAL_IDENTS:
+            continue
         idents.append(tok)
         if _ARTIFACT_IDENT_RE.match(tok):
             artifact_hits += 1
@@ -521,6 +1099,7 @@ def compute_r2i_readability(code: str) -> R2IReport:
 
     ugly_casts = len(_UGLY_PTR_CAST_RE.findall(no_strings))
     raw_labels = len(_RAW_LABEL_RE.findall(no_strings))
+    raw_stl_templates = len(_RAW_STL_TEMPLATE_NOISE_RE.findall(no_strings))
     struct_accesses = len(re.findall(r"->|\.[A-Za-z_]", no_strings))
 
     # Max brace nesting depth (subtract 1 for outer function body)
@@ -548,6 +1127,8 @@ def compute_r2i_readability(code: str) -> R2IReport:
     score -= min(0.45, artifact_ratio * 0.90)
     score -= min(0.22, goto_count * 0.06 + raw_labels * 0.04)
     score -= min(0.25, ugly_casts * 0.07)
+    if raw_stl_templates > 0:
+        score -= min(0.16, raw_stl_templates * 0.012)
     if nesting > 4:
         score -= min(0.12, (nesting - 4) * 0.03)
     if loc > 250:

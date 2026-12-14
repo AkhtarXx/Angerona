@@ -100,6 +100,7 @@ class ClassHierarchy:
     confidence: float = 0.0
     role: str = "user_candidate"
     role_reason: str = "no_runtime_support_evidence"
+    methods: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Return a stable JSON-ready class record."""
@@ -108,6 +109,7 @@ class ClassHierarchy:
             "vtables": list(self.vtables),
             "constructors": list(self.constructors),
             "destructors": list(self.destructors),
+            "methods": list(self.methods),
             "parents": list(self.parents),
             "children": list(self.children),
             "rtti_type_info": self.rtti_type_info,
@@ -2301,10 +2303,260 @@ class CppRecoveryAgent:
                 role_reason=role_reason,
             )
 
+        self._recover_nonpolymorphic_method_classes(classes)
+
         self._classes = classes
         self._infer_itanium_rtti_hierarchy(classes)
         self._infer_prefix_hierarchy(classes)
         return classes
+
+    _NON_CLASS_NAMESPACES = frozenset({
+        "",
+        "global",
+        "<global>",
+        "std",
+        "__gnu_cxx",
+        "__cxxabiv1",
+        "__cxxabi",
+        "__abi",
+    })
+    _NON_CLASS_THIS_TYPES = frozenset({
+        "void", "char", "uchar", "signed", "unsigned", "short", "ushort",
+        "int", "uint", "long", "ulong", "longlong", "ulonglong", "float",
+        "double", "bool", "byte", "size_t", "ssize_t", "ptrdiff_t",
+        "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t",
+        "int64_t", "uint64_t", "uintptr_t", "intptr_t",
+        "undefined", "undefined1", "undefined2", "undefined4", "undefined8",
+        "string", "wstring", "ostream", "istream", "iostream", "ios",
+    })
+    _THIS_PARAM_RE = re.compile(
+        r"\(\s*(?:const\s+|struct\s+|class\s+)?([A-Za-z_][A-Za-z0-9_:]*(?:<[^()<>]+>)?)\s*\*\s*this\b"
+    )
+
+    def _is_excluded_nonpoly_class(self, class_name: str) -> bool:
+        cn = (class_name or "").strip()
+        if not cn:
+            return True
+        low = cn.lower()
+        if low in self._NON_CLASS_NAMESPACES:
+            return True
+        if cn.startswith(("<EXTERNAL>", "__", "_GLOBAL__", "std::", "__gnu_cxx::", "__cxxabiv1::", "__cxxabi::", "__abi::")):
+            return True
+        if low in self._NON_CLASS_THIS_TYPES:
+            return True
+        role, _ = self.classify_class_role(cn)
+        if role != "user_candidate":
+            return True
+        # Reject compiler-internal template/helper namespaces starting with `_<Upper>`
+        head = cn.split("::", 1)[0]
+        if len(head) >= 2 and head[0] == "_" and (head[1].isupper() or head[1] == "_"):
+            return True
+        return False
+
+    @staticmethod
+    def _split_qualified_cpp_symbol(symbol: str) -> tuple[str | None, str]:
+        """Split a demangled C++ qualified symbol ``A::B::method(args)`` -> ``('A::B', 'method')``."""
+        text = (symbol or "").strip()
+        if not text:
+            return None, ""
+        # Strip return type prefix if present (e.g. `void TrieNode::mix(TrieNode *this, char)`)
+        # and parameter list suffix `(...)` while respecting template angle brackets `<...>`.
+        paren_depth = 0
+        angle_depth = 0
+        cut_paren = len(text)
+        for idx, ch in enumerate(text):
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">" and angle_depth > 0:
+                angle_depth -= 1
+            elif ch == "(" and angle_depth == 0:
+                # Ignore `operator()` itself
+                if text[max(0, idx - 8) : idx] == "operator":
+                    continue
+                cut_paren = idx
+                break
+        head = text[:cut_paren].strip()
+        # Drop any leading return-type tokens separated by space outside `<...>`
+        last_space = -1
+        angle_depth = 0
+        for idx, ch in enumerate(head):
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">" and angle_depth > 0:
+                angle_depth -= 1
+            elif ch in " \t*" and angle_depth == 0:
+                last_space = idx
+        if last_space != -1:
+            candidate = head[last_space + 1 :].strip()
+            if "::" in candidate:
+                head = candidate
+
+        # Find the last `::` outside template `<...>`
+        split_pos = -1
+        angle_depth = 0
+        i = 0
+        while i + 1 < len(head):
+            ch = head[i]
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">" and angle_depth > 0:
+                angle_depth -= 1
+            elif ch == ":" and head[i + 1] == ":" and angle_depth == 0:
+                split_pos = i
+                i += 2
+                continue
+            i += 1
+        if split_pos <= 0:
+            return None, head
+        cls_part = head[:split_pos].strip()
+        meth_part = head[split_pos + 2 :].strip()
+        return (cls_part or None), meth_part
+
+    def _recover_nonpolymorphic_method_classes(
+        self, classes: dict[str, ClassHierarchy]
+    ) -> None:
+        """Recover non-polymorphic C++ classes lacking vtables/RTTI from method symbols & DWARF.
+
+        Inspects function nodes for:
+          1. Ghidra/DWARF non-Global ``namespace`` property (e.g. ``namespace="TrieNode"``)
+          2. Demangled or Itanium-mangled ``ClassName::method`` symbols (e.g. ``_ZN8TrieNode3mixEc``)
+          3. Explicit ``ClassName *this`` parameter in ``signature`` / ``params`` / ``decompiled`` header
+        """
+        grouped: dict[str, dict[str, Any]] = {}
+
+        for node in self.graph.nodes:
+            if node.kind != "function":
+                continue
+            props = node.properties or {}
+            if props.get("is_external") or props.get("is_thunk"):
+                continue
+            raw_name = (node.name or "").strip()
+            if not raw_name or self._is_vtable_name(raw_name):
+                continue
+            if raw_name.startswith(self._GNU_VTABLE_PREFIXES) or raw_name.startswith(self._GNU_RTI_PREFIXES):
+                continue
+            if self._MSVC_VFTABLE_RE.match(raw_name) or self._MSVC_RTI_RE.match(raw_name):
+                continue
+
+            class_name: str | None = None
+            method_name = raw_name
+            compiler_hint = "unknown"
+
+            # Source 1: Ghidra/DWARF `namespace` property
+            ns = str(props.get("namespace") or "").strip()
+            if ns and ns.lower() not in self._NON_CLASS_NAMESPACES:
+                class_name = ns
+                method_name = raw_name
+
+            # Source 2: Itanium mangled or already-demangled `Class::method` name
+            if not class_name:
+                if raw_name.startswith("_Z"):
+                    compiler_hint = "gnu"
+                    if self._is_ctor_name(raw_name) or self._is_dtor_name(raw_name):
+                        ctor_cls = self._extract_class_from_ctor_dtor(raw_name)
+                        if ctor_cls:
+                            class_name = ctor_cls
+                            method_name = (
+                                f"~{ctor_cls.split('::')[-1]}"
+                                if self._is_dtor_name(raw_name)
+                                else ctor_cls.split("::")[-1]
+                            )
+                    if not class_name:
+                        demangled = self.demangle_name(raw_name)
+                        if demangled and demangled != raw_name and not demangled.startswith(("vtable for ", "VTT for ", "typeinfo ")):
+                            cls_part, meth_part = self._split_qualified_cpp_symbol(demangled)
+                            if cls_part:
+                                class_name = cls_part
+                                method_name = meth_part
+                elif "::" in raw_name:
+                    cls_part, meth_part = self._split_qualified_cpp_symbol(raw_name)
+                    if cls_part:
+                        class_name = cls_part
+                        method_name = meth_part
+
+            # Source 3: Explicit `ClassName *this` parameter in signature / params / decompiled header
+            if not class_name:
+                sig = str(props.get("signature") or "")
+                decomp = str(props.get("decompiled") or props.get("decompilation") or "")
+                header_text = sig or "\n".join(decomp.splitlines()[:6])
+                m_this = self._THIS_PARAM_RE.search(header_text)
+                if m_this:
+                    class_name = m_this.group(1).strip()
+                else:
+                    for p in (props.get("params") or []):
+                        if isinstance(p, dict) and str(p.get("name") or "").strip() == "this":
+                            ptype = str(p.get("type") or "").strip()
+                            ptype = re.sub(r"^(?:const|struct|class)\s+", "", ptype)
+                            ptype = ptype.rstrip("*& \t").strip()
+                            if ptype:
+                                class_name = ptype
+                                break
+
+            if not class_name or self._is_excluded_nonpoly_class(class_name):
+                continue
+
+            # Determine if this member is a constructor, destructor, or regular method
+            bare_cls = class_name.split("::")[-1].split("<", 1)[0].strip()
+            bare_meth = method_name.split("(", 1)[0].split("<", 1)[0].strip()
+            is_ctor = (
+                self._is_ctor_name(raw_name)
+                or (bare_meth == bare_cls and bool(bare_cls))
+            )
+            is_dtor = (
+                self._is_dtor_name(raw_name)
+                or bare_meth == f"~{bare_cls}"
+                or bare_meth.startswith("~")
+            )
+            if compiler_hint == "unknown" and raw_name.startswith("_Z"):
+                compiler_hint = "gnu"
+            elif compiler_hint == "unknown" and raw_name.startswith("?"):
+                compiler_hint = "msvc"
+
+            entry = grouped.setdefault(
+                class_name,
+                {"ctors": set(), "dtors": set(), "methods": set(), "compiler": "unknown"},
+            )
+            if is_dtor:
+                entry["dtors"].add(node.id)
+            elif is_ctor:
+                entry["ctors"].add(node.id)
+            else:
+                entry["methods"].add(node.id)
+            if entry["compiler"] == "unknown" and compiler_hint != "unknown":
+                entry["compiler"] = compiler_hint
+
+        for class_name, info in grouped.items():
+            ctors = sorted(info["ctors"])
+            dtors = sorted(info["dtors"])
+            methods = sorted(info["methods"])
+            if not (ctors or dtors or methods):
+                continue
+            if class_name in classes:
+                existing = classes[class_name]
+                for c in ctors:
+                    if c not in existing.constructors:
+                        existing.constructors.append(c)
+                for d in dtors:
+                    if d not in existing.destructors:
+                        existing.destructors.append(d)
+                for m in methods:
+                    if m not in existing.methods and m not in existing.constructors and m not in existing.destructors:
+                        existing.methods.append(m)
+                continue
+            classes[class_name] = ClassHierarchy(
+                class_name=class_name,
+                vtables=[],
+                constructors=ctors,
+                destructors=dtors,
+                methods=methods,
+                parents=[],
+                children=[],
+                rtti_type_info=None,
+                compiler=info["compiler"],
+                confidence=0.80,
+                role="user_candidate",
+                role_reason="nonpolymorphic_method_symbols",
+            )
 
     def _harvest_vftable_text_classes(self) -> set[str]:
         pattern = re.compile(

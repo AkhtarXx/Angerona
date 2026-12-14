@@ -40,6 +40,18 @@ _GCC_COMMENT_RE = re.compile(rb"GCC:\s*\([^)]*\)\s*([0-9][0-9.\-+a-zA-Z~]*)")
 _CLANG_COMMENT_RE = re.compile(rb"(?:clang|LLVM)\s+version\s+([0-9][0-9.\-+a-zA-Z~]*)", re.I)
 _RUSTC_COMMENT_RE = re.compile(rb"rustc\s+version\s+([0-9][0-9.\-+a-zA-Z~]*)")
 _MSVC_MARKER_RE = re.compile(rb"(?:Microsoft\s+\(R\)\s+Optimizing\s+Compiler|VCRUNTIME140|ucrtbase\.dll)", re.I)
+_DOTNET_SINGLEFILE_BUNDLE_SIG = bytes.fromhex(
+    "8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae"
+)
+_DOTNET_SINGLEFILE_BUNDLE_SIG_SHORT = bytes.fromhex(
+    "8b1202b96a612038727b930214d7a032"
+)
+_DART_AOT_MARKERS = (
+    b"_kDartVmSnapshotData",
+    b"_kDartVmSnapshotInstructions",
+    b"_kDartIsolateSnapshotData",
+    b"_kDartIsolateSnapshotInstructions",
+)
 
 
 @dataclass
@@ -49,8 +61,8 @@ class DetectedBuildProfile:
     binary_path: str
     binary_format: str = "unknown"       # elf | pe | macho | raw
     architecture: str = "unknown"        # x86_64 | i386 | aarch64 | arm | unknown
-    language: str = "c"                  # c | cpp | rust | go
-    compiler_family: str = "unknown"     # gcc | clang | msvc | rustc | go | unknown
+    language: str = "c"                  # c | cpp | rust | go | dart | dotnet | csharp | python
+    compiler_family: str = "unknown"     # gcc | clang | msvc | rustc | go | flutter-aot | dotnet-singlefile | unknown
     compiler_version: str = ""
     is_pie: bool = True
     has_stack_protector: bool = False
@@ -58,19 +70,36 @@ class DetectedBuildProfile:
     estimated_opt_order: list[str] = field(default_factory=lambda: ["-O0", "-O1", "-O2", "-Os"])
     evidence: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if isinstance(self.compiler_version, (bytes, bytearray)):
+            self.compiler_version = bytes(self.compiler_version).decode("utf-8", errors="replace")
+
+    @property
+    def c_applicable(self) -> bool:
+        return self.language in {"c", "cpp"}
+
     def as_dict(self) -> dict[str, Any]:
+        version_str = (
+            bytes(self.compiler_version).decode("utf-8", errors="replace")
+            if isinstance(self.compiler_version, (bytes, bytearray))
+            else str(self.compiler_version)
+        )
         return {
             "binary_path": self.binary_path,
             "binary_format": self.binary_format,
             "architecture": self.architecture,
             "language": self.language,
             "compiler_family": self.compiler_family,
-            "compiler_version": self.compiler_version,
+            "compiler_version": version_str,
+            "c_applicable": self.c_applicable,
             "is_pie": self.is_pie,
             "has_stack_protector": self.has_stack_protector,
             "is_stripped": self.is_stripped,
             "estimated_opt_order": list(self.estimated_opt_order),
-            "evidence": list(self.evidence),
+            "evidence": [
+                e.decode("utf-8", errors="replace") if isinstance(e, (bytes, bytearray)) else str(e)
+                for e in self.evidence
+            ],
         }
 
 
@@ -125,6 +154,15 @@ def _host_arch() -> str:
         "i386": "i386",
         "i686": "i386",
     }.get(m, m)
+
+
+def _host_binary_format() -> str:
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        return "pe"
+    if sys_name == "darwin":
+        return "macho"
+    return "elf"
 
 
 def _detect_elf_details(data: bytes, profile: DetectedBuildProfile) -> None:
@@ -254,6 +292,19 @@ def _detect_language_hints(data: bytes, profile: DetectedBuildProfile) -> None:
     # debug sections far beyond the first 8 MiB.
     sample = data
     lower = sample.lower()
+    if any(marker in sample for marker in _DART_AOT_MARKERS):
+        profile.language = "dart"
+        profile.compiler_family = "flutter-aot"
+        profile.evidence.append("Flutter/Dart AOT snapshot symbols (_kDart*Snapshot*) present")
+        return
+    if (
+        _DOTNET_SINGLEFILE_BUNDLE_SIG in sample
+        or _DOTNET_SINGLEFILE_BUNDLE_SIG_SHORT in sample
+    ):
+        profile.language = "dotnet"
+        profile.compiler_family = "dotnet-singlefile"
+        profile.evidence.append(".NET single-file BundleHeader signature present")
+        return
     if (
         b"pyinstaller" in lower
         or b"pyz-00" in lower
@@ -286,7 +337,7 @@ def _detect_language_hints(data: bytes, profile: DetectedBuildProfile) -> None:
         profile.compiler_family = "rustc"
         rustc_match = _RUSTC_COMMENT_RE.search(data)
         if rustc_match:
-            profile.compiler_version = rustc_match.group(1)
+            profile.compiler_version = rustc_match.group(1).decode("utf-8", errors="ignore")
             profile.evidence.append(f"rustc version {profile.compiler_version}")
         profile.evidence.append("Rust panic/runtime markers present")
         return
@@ -378,7 +429,17 @@ def detect_build_profile(
     elif data[:4] in {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"}:
         profile.binary_format = "macho"
         profile.compiler_family = "clang"
-        profile.architecture = "aarch64" if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"} else "x86_64"
+        if len(data) >= 8:
+            endian = "<" if data[:4] in {b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"} else ">"
+            cputype = struct.unpack_from(f"{endian}I", data, 4)[0]
+            profile.architecture = {
+                0x0100000C: "aarch64",
+                0x01000007: "x86_64",
+                7: "i386",
+                12: "arm",
+            }.get(cputype, "aarch64" if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"} else "x86_64")
+        else:
+            profile.architecture = "aarch64" if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"} else "x86_64"
     else:
         profile.binary_format = "raw"
         # Text artifacts (source, scripts, markup) are not native binaries;
@@ -446,6 +507,10 @@ def candidate_profiles(
     """Return ranked, host-available compiler + flag profiles matching ``profile``."""
     is_cpp = profile.language == "cpp"
     host = _host_arch()
+    host_fmt = _host_binary_format()
+
+    if profile.binary_format in {"raw", "text"}:
+        return []
 
     # Determine base hardening/PIE flags to mirror the original binary
     base_flags: list[str] = []
@@ -464,21 +529,52 @@ def candidate_profiles(
         if shutil.which(exe) is not None:
             compilers.append((exe, fam, list(extra or [])))
 
-    if profile.binary_format == "pe":
+    def _has_cross_sysroot(triple: str) -> bool:
+        return (
+            shutil.which(f"{triple}-gcc") is not None
+            or shutil.which(f"{triple}-ld") is not None
+            or Path(f"/usr/{triple}").is_dir()
+        )
+
+    is_native_match = (
+        profile.binary_format in {host_fmt, "unknown"}
+        and profile.architecture in {host, "unknown"}
+    )
+
+    if profile.binary_format == "pe" and not is_native_match:
         if profile.architecture == "x86_64":
             _add("x86_64-w64-mingw32-g++" if is_cpp else "x86_64-w64-mingw32-gcc", "gcc")
-            _add("clang++" if is_cpp else "clang", "clang", ["--target=x86_64-w64-mingw32"])
+            if _has_cross_sysroot("x86_64-w64-mingw32"):
+                _add("clang++" if is_cpp else "clang", "clang", ["--target=x86_64-w64-mingw32"])
         elif profile.architecture == "i386":
             _add("i686-w64-mingw32-g++" if is_cpp else "i686-w64-mingw32-gcc", "gcc")
-    elif profile.architecture == "aarch64" and host != "aarch64":
-        _add("aarch64-linux-gnu-g++" if is_cpp else "aarch64-linux-gnu-gcc", "gcc")
-        _add("clang++" if is_cpp else "clang", "clang", ["--target=aarch64-linux-gnu"])
-    elif profile.architecture == "i386" and host == "x86_64":
-        _add("g++" if is_cpp else "gcc", "gcc", ["-m32"])
-        _add("clang++" if is_cpp else "clang", "clang", ["-m32"])
+            if _has_cross_sysroot("i686-w64-mingw32"):
+                _add("clang++" if is_cpp else "clang", "clang", ["--target=i686-w64-mingw32"])
+        elif profile.architecture == "aarch64":
+            _add("aarch64-w64-mingw32-g++" if is_cpp else "aarch64-w64-mingw32-gcc", "gcc")
+    elif profile.binary_format == "macho" and not is_native_match:
+        # Only allow genuine osxcross toolchains on non-macOS hosts; never native Linux gcc/clang!
+        if profile.architecture == "aarch64":
+            _add("oa64-clang++" if is_cpp else "oa64-clang", "clang")
+        elif profile.architecture == "x86_64":
+            _add("o64-clang++" if is_cpp else "o64-clang", "clang")
+    elif profile.binary_format == "elf" and not is_native_match:
+        if profile.architecture == "aarch64":
+            _add("aarch64-linux-gnu-g++" if is_cpp else "aarch64-linux-gnu-gcc", "gcc")
+            if _has_cross_sysroot("aarch64-linux-gnu"):
+                _add("clang++" if is_cpp else "clang", "clang", ["--target=aarch64-linux-gnu"])
+        elif profile.architecture == "x86_64" and host_fmt != "elf":
+            _add("x86_64-linux-gnu-g++" if is_cpp else "x86_64-linux-gnu-gcc", "gcc")
+        elif profile.architecture == "i386" and host_fmt == "elf" and host == "x86_64":
+            _add("g++" if is_cpp else "gcc", "gcc", ["-m32"])
+            _add("clang++" if is_cpp else "clang", "clang", ["-m32"])
+        elif profile.architecture == "arm":
+            _add("arm-linux-gnueabihf-g++" if is_cpp else "arm-linux-gnueabihf-gcc", "gcc")
+        elif profile.architecture == "riscv64":
+            _add("riscv64-linux-gnu-g++" if is_cpp else "riscv64-linux-gnu-gcc", "gcc")
 
-    # Native host compilers (ordered with detected compiler family first!)
-    if not compilers or (profile.binary_format == "elf" and profile.architecture in {host, "unknown"}):
+    # Native host compilers ONLY when binary format AND architecture match host!
+    if is_native_match:
         preferred_order = (
             [("clang++" if is_cpp else "clang", "clang"), ("g++" if is_cpp else "gcc", "gcc")]
             if profile.compiler_family == "clang"
@@ -491,14 +587,11 @@ def candidate_profiles(
 
     if not compilers:
         # Never fall back to a native compiler for a foreign binary format or
-        # architecture: a PE32 target compiled as host ELF is not evidence, and
-        # neither is an ARM/RISC-V ELF compiled as host x86-64.
-        if (
-            profile.binary_format in {"pe", "macho"}
-            or profile.architecture not in {host, "unknown"}
-        ):
+        # architecture: a PE/Mach-O target compiled as host ELF is not evidence,
+        # and neither is an ARM/RISC-V ELF compiled as host x86-64.
+        if not is_native_match:
             return []
-        # Last-resort fallback to whatever gcc/clang exists
+        # Last-resort fallback to whatever gcc/clang exists for native host targets
         for exe, fam in (("gcc", "gcc"), ("clang", "clang")):
             _add(exe, fam)
 

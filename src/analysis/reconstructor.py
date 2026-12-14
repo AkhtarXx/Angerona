@@ -142,8 +142,14 @@ _SKIP_EXACT = frozenset({
     "frame_dummy", "_dl_relocate_static_pie", "__cxa_finalize",
     "__stack_chk_fail", "_ITM_registerTMCloneTable", "_ITM_deregisterTMCloneTable",
     "__gmon_start__", "__do_global_ctors_aux", "call_weak_fn",
+    # MSVC CRT startup & security cookie boilerplate
+    "___tmainCRTStartup", "__tmainCRTStartup",
+    "mainCRTStartup", "_mainCRTStartup", "wmainCRTStartup", "_wmainCRTStartup",
+    "WinMainCRTStartup", "_WinMainCRTStartup", "wWinMainCRTStartup", "_wWinMainCRTStartup",
+    "__scrt_common_main", "__scrt_common_main_seh",
+    "__security_init_cookie", "_security_init_cookie", "__security_check_cookie",
 })
-_SKIP_PREFIXES = ("__libc_", "__gnu_", "__cxa_", "__x86_", "__asan_", "__ubsan_", "_GLOBAL__", "std::", ".")
+_SKIP_PREFIXES = ("__libc_", "__gnu_", "__cxa_", "__x86_", "__asan_", "__ubsan_", "__scrt_", "_GLOBAL__", "std::", ".")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _C_KEYWORDS = frozenset({
     "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
@@ -228,6 +234,7 @@ class ReconstructedFunction:
     trust_badge: str = "DRAFT"                   # VERIFIED | STRUCTURALLY_VERIFIED | BEHAVIORALLY_VERIFIED | PARTIAL | DRAFT
     compiled: bool = False
     link_stubs_used: bool = False
+    verification_caveats: list[str] = field(default_factory=list)
     winning_compiler: str = ""
     winning_flags: list[str] = field(default_factory=list)
     structural_score: float = 0.0
@@ -268,6 +275,7 @@ class ReconstructedFunction:
             "trust_badge": self.trust_badge,
             "compiled": self.compiled,
             "link_stubs_used": self.link_stubs_used,
+            "verification_caveats": list(self.verification_caveats),
             "winning_compiler": self.winning_compiler,
             "winning_flags": list(self.winning_flags),
             "structural_score": round(self.structural_score, 4),
@@ -493,17 +501,57 @@ def _is_boilerplate_func(
     return False
 
 
+_MSVC_CRT_CALLEE_MARKERS = frozenset({
+    "__scrt_acquire_startup_lock",
+    "__scrt_release_startup_lock",
+    "__scrt_uninitialize_crt",
+    "__scrt_initialize_crt",
+    "__scrt_is_ucrt_dll_in_use",
+    "__scrt_get_show_window_mode",
+    "_initterm",
+    "_initterm_e",
+    "__p___argc",
+    "__p___argv",
+    "__p___wargv",
+    "_get_initial_narrow_environment",
+    "_get_initial_wide_environment",
+    "_get_narrow_winmain_command_line",
+    "_get_wide_winmain_command_line",
+    "__getmainargs",
+    "__wgetmainargs",
+    "_register_thread_local_exe_atexit_callback",
+})
+_MSVC_ARG_SETUP_MARKERS = (
+    "__p___argc",
+    "__p___argv",
+    "__p___wargv",
+    "_get_initial_narrow_environment",
+    "_get_initial_wide_environment",
+    "_get_narrow_winmain_command_line",
+    "_get_wide_winmain_command_line",
+    "__getmainargs",
+    "__wgetmainargs",
+    "__scrt_get_show_window_mode",
+    "GetStartupInfoA",
+    "GetStartupInfoW",
+)
+_MSVC_EXIT_HELPERS = frozenset({
+    "exit", "_exit", "_cexit", "_c_exit", "ExitProcess", "quick_exit",
+})
+
+
 def detect_main_function_name(functions: list[dict[str, Any]]) -> str | None:
     """Identify the user entry (``main``/``WinMain``) across ELF and PE/MSVC.
 
-    For MSVC PE the executable entry is ``___tmainCRTStartup``; the real user
+    For MSVC PE the executable entry is ``entry`` -> ``__scrt_common_main_seh``
+    / ``___tmainCRTStartup`` (often stripped to ``FUN_...``); the real user
     entry is the function that CRT startup calls (``WinMain``/``wWinMain``/
-    ``main`` or an unnamed ``FUN_...``).  Returning the CRT startup as ``main``
+    ``main`` or an unnamed ``FUN_...``). Returning the CRT startup as ``main``
     was a semantic error and wasted the reconstruction budget.
     """
     by_name = {str(f.get("name") or ""): f for f in functions}
     names = set(by_name)
-    for candidate in ("main", "wmain", "WinMain", "wWinMain", "_main"):
+    for candidate in ("main", "wmain", "WinMain", "wWinMain", "_main", "_WinMain", "_wWinMain"):
         if candidate in names:
             return candidate
 
@@ -512,44 +560,111 @@ def detect_main_function_name(functions: list[dict[str, Any]]) -> str | None:
         "__tmainCRTStartup",
         "mainCRTStartup",
         "_mainCRTStartup",
+        "wmainCRTStartup",
+        "_wmainCRTStartup",
+        "WinMainCRTStartup",
+        "_WinMainCRTStartup",
+        "wWinMainCRTStartup",
+        "_wWinMainCRTStartup",
         "__scrt_common_main",
         "__scrt_common_main_seh",
+        "__security_init_cookie",
+        "_security_init_cookie",
     }
 
-    def _user_entry(f: dict[str, Any]) -> str | None:
-        def _collect(source: dict[str, Any]) -> list[str]:
-            found: list[str] = []
-            for callee in source.get("callees") or []:
-                c = str(callee)
-                if (
-                    c in names
-                    and c not in crt_names
-                    and c not in _SKIP_EXACT
-                    and not c.startswith(_SKIP_PREFIXES)
-                    and not c.startswith("__")
-                ):
-                    found.append(c)
-            return found
+    def _is_security_init_cookie(fn: dict[str, Any]) -> bool:
+        nm = str(fn.get("name") or "")
+        if nm in {"__security_init_cookie", "_security_init_cookie"}:
+            return True
+        callees_set = {str(c) for c in (fn.get("callees") or [])}
+        if {"GetSystemTimeAsFileTime", "GetCurrentProcessId", "QueryPerformanceCounter"}.issubset(callees_set):
+            return True
+        decomp = str(fn.get("decompiled") or fn.get("decompilation") or "")
+        return "0x2b992ddfa232" in decomp.lower()
 
-        for callee in f.get("callees") or []:
-            c = str(callee)
-            if c in crt_names:
-                crt = by_name.get(c)
-                if crt:
-                    candidates = _collect(crt)
-                    # Prefer the explicit user entry or a Ghidra ``FUN_`` body.
-                    for candidate in candidates:
-                        if candidate in {"main", "wmain", "WinMain", "wWinMain"} or candidate.startswith("FUN_"):
-                            return candidate
-                    if candidates:
-                        return candidates[0]
+    def _is_crt_wrapper(fn: dict[str, Any]) -> bool:
+        nm = str(fn.get("name") or "")
+        if nm in crt_names:
+            return True
+        if nm.startswith("__scrt_"):
+            return "main" in nm.lower()
+        callees_set = {str(c) for c in (fn.get("callees") or [])}
+        return len(callees_set & _MSVC_CRT_CALLEE_MARKERS) >= 2
+
+    def _is_user_candidate(cname: str) -> bool:
+        if (
+            cname not in names
+            or cname in crt_names
+            or cname in _SKIP_EXACT
+            or cname in _MSVC_EXIT_HELPERS
+            or cname.startswith(_SKIP_PREFIXES)
+            or cname.startswith("__")
+        ):
+            return False
+        target = by_name.get(cname)
+        if target is not None and (_is_crt_wrapper(target) or _is_security_init_cookie(target)):
+            return False
+        return True
+
+    def _pick_from_crt_body(crt: dict[str, Any], visited: set[str]) -> str | None:
+        crt_name = str(crt.get("name") or "")
+        if crt_name in visited or len(visited) >= 5:
+            return None
+        visited.add(crt_name)
+
+        callees = [str(c) for c in (crt.get("callees") or [])]
+        # 1. Explicit named user entry directly called by CRT wrapper
+        for c in callees:
+            if c in {"main", "wmain", "WinMain", "wWinMain", "_main", "_WinMain", "_wWinMain"} and c in names:
+                return c
+
+        # 2. In decompiled CRT startup, user main/WinMain is called right after argc/argv/env/winmain setup
+        decomp = str(crt.get("decompiled") or crt.get("decompilation") or "")
+        if decomp:
+            last_setup_pos = -1
+            for marker in _MSVC_ARG_SETUP_MARKERS:
+                pos = decomp.rfind(marker)
+                if pos > last_setup_pos:
+                    last_setup_pos = pos
+            if last_setup_pos >= 0:
+                tail = decomp[last_setup_pos:]
+                for m_call in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", tail):
+                    callee = m_call.group(1)
+                    if callee in _MSVC_ARG_SETUP_MARKERS or callee in _C_KEYWORDS:
+                        continue
+                    if _is_user_candidate(callee):
+                        return callee
+
+        # 3. Traverse nested CRT startup wrapper (e.g. mainCRTStartup -> __scrt_common_main_seh)
+        for c in callees:
+            child = by_name.get(c)
+            if child is not None and _is_crt_wrapper(child) and not _is_security_init_cookie(child):
+                nested = _pick_from_crt_body(child, visited)
+                if nested:
+                    return nested
+
+        # 4. Fallback: pick best non-CRT internal callee (prefer largest FUN_/sub_ body)
+        candidates = [c for c in callees if _is_user_candidate(c)]
+        if candidates:
+            fun_cands = [c for c in candidates if c.startswith(("FUN_", "sub_"))]
+            pool = fun_cands or candidates
+            return max(pool, key=lambda c: (int(by_name[c].get("size") or 0), len(by_name[c].get("callees") or []), c))
+        return None
+
+    def _user_entry(f: dict[str, Any]) -> str | None:
+        callees = [str(c) for c in (f.get("callees") or [])]
+        # First pass: inspect any named or stripped MSVC CRT wrapper callees
+        for c in callees:
+            child = by_name.get(c)
+            if child is None or _is_security_init_cookie(child):
                 continue
-            if (
-                c in names
-                and c not in _SKIP_EXACT
-                and not c.startswith(_SKIP_PREFIXES)
-                and not c.startswith("__")
-            ):
+            if _is_crt_wrapper(child):
+                found = _pick_from_crt_body(child, set())
+                if found:
+                    return found
+        # Second pass: direct non-CRT user callee
+        for c in callees:
+            if _is_user_candidate(c):
                 return c
         return None
 
@@ -561,6 +676,13 @@ def detect_main_function_name(functions: list[dict[str, Any]]) -> str | None:
             if m and m.group(1) in names:
                 return m.group(1)
             user = _user_entry(f)
+            if user:
+                return user
+
+    # Also check direct MSVC CRT entrypoints when no generic `entry` wrapper exists
+    for f in functions:
+        if _is_crt_wrapper(f) and not _is_security_init_cookie(f):
+            user = _pick_from_crt_body(f, set())
             if user:
                 return user
     return None
@@ -662,9 +784,13 @@ def compute_trust_badge(
     behavioral_equivalent: bool,
     behavioral_status: str,
     vuln_erasure_detected: bool = False,
+    link_stubs_used: bool = False,
 ) -> str:
     """Assign an honest, evidence-backed verification badge for bug hunters."""
     if not compiled:
+        return "DRAFT"
+    if link_stubs_used:
+        # Synthesized link stubs are a compilation scaffold only — never verified.
         return "DRAFT"
     if vuln_erasure_detected:
         # A candidate that silently removed a vulnerability must never outrank
@@ -776,7 +902,7 @@ class ProjectHeaderState:
 
     def register_function(self, orig_name: str, clean_name: str, prototype: str) -> None:
         self.name_map[orig_name] = clean_name
-        if prototype and clean_name != "main":
+        if prototype and clean_name not in {"main", "WinMain", "wWinMain"}:
             self.prototypes[clean_name] = prototype.rstrip(";").strip()
 
     def render_header(self, *, extra_types: str = "") -> str:
@@ -1376,6 +1502,77 @@ def reconstruct_binary(
             progress_cb(msg)
 
     target_sha = _sha256_file(bp)
+
+    # Zero-cost pre-flight gates MUST run BEFORE slow Ghidra/IDA export_analysis()!
+    preloaded_analysis: dict[str, Any] | None = None
+    if rcfg.preexported_analysis and Path(rcfg.preexported_analysis).is_file():
+        preloaded_analysis = json.loads(Path(rcfg.preexported_analysis).read_text(encoding="utf-8"))
+        declared_sha = str((preloaded_analysis.get("metadata") or {}).get("sha256") or "").strip().lower()
+        if declared_sha and declared_sha != target_sha.lower():
+            raise ValueError(
+                "pre-exported analysis.json does not match the target binary: "
+                f"analysis sha256={declared_sha[:16]}... target sha256={target_sha[:16]}..."
+            )
+
+    build_profile = detect_build_profile(
+        bp,
+        engine_metadata=(preloaded_analysis.get("metadata") or {}) if preloaded_analysis is not None else None,
+    )
+    if (
+        build_profile.language not in {"c", "cpp"}
+        and not rcfg.allow_non_c_reconstruction
+    ):
+        raise ValueError(
+            f"target language is {build_profile.language!r} "
+            f"({build_profile.compiler_family}); C source reconstruction is not "
+            "applicable. Use the language-specific extraction/decompilation path, "
+            "or pass --allow-non-c-reconstruction for an explicitly experimental draft."
+        )
+    if not rcfg.allow_packed_reconstruction:
+        from .packing_detect import detect_packing_file
+
+        packing = detect_packing_file(bp)
+        # Do NOT exempt unknown-family packing (`family == ""`) when strength >= 0.5!
+        if packing.strength >= 0.5 and packing.family not in {
+            "go-runtime",
+            "dotnet-aot",
+            "dotnet-managed",
+        }:
+            raise ValueError(
+                f"target appears packed/protected "
+                f"(family={packing.family or 'unknown'!r}, strength={packing.strength:.2f}). "
+                "Refusing to reconstruct ciphertext; unpack/decrypt first or pass "
+                "--allow-packed-reconstruction for an explicitly experimental draft."
+            )
+    compiler_candidates = candidate_profiles(build_profile, max_candidates=4)
+    if not compiler_candidates and not rcfg.allow_unverified_drafts:
+        raise RuntimeError(
+            "No compatible C/C++ compiler for "
+            f"{build_profile.binary_format}/{build_profile.architecture}. "
+            "Install the matching cross-compiler (for PE x86_64: x86_64-w64-mingw32-gcc; "
+            "for PE i386: i686-w64-mingw32-gcc) "
+            "or pass --allow-unverified-drafts to write a drafts/ tree without "
+            "compile/behavioral verification."
+        )
+
+    # Validate AI credentials/provider BEFORE launching expensive Ghidra/IDA analysis
+    client = ai_client or resolve_ai_provider(
+        provider=rcfg.provider,
+        model=rcfg.primary_model,
+        thinking=rcfg.thinking,
+        creds_file=rcfg.creds_file,
+        timeout=rcfg.request_timeout,
+        sse_wall_budget=rcfg.sse_wall_budget,
+        api_base=rcfg.api_base,
+        api_key_env=rcfg.api_key_env,
+        allow_remote=rcfg.allow_remote_ai,
+    )
+    if rcfg.max_cost_usd is not None and not isinstance(client, CloudflareAIClient):
+        raise ValueError(
+            "--max-cost-usd requires a provider that reports USD cost; "
+            "use --max-wall-seconds for OpenAI-compatible/local endpoints"
+        )
+
     app_cfg = load_config(rcfg.engine)
     runs_dir = Path(rcfg.output_dir).expanduser().resolve() if rcfg.output_dir else app_cfg.runs_dir
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -1390,8 +1587,8 @@ def reconstruct_binary(
 
     # Step 1: Engine extraction (IDA Pro or Ghidra) or reuse pre-exported analysis.json
     analysis: dict[str, Any]
-    if rcfg.preexported_analysis and Path(rcfg.preexported_analysis).is_file():
-        analysis = json.loads(Path(rcfg.preexported_analysis).read_text(encoding="utf-8"))
+    if preloaded_analysis is not None:
+        analysis = preloaded_analysis
         ws.log("reconstruct", f"Loaded pre-exported analysis from {rcfg.preexported_analysis}")
     else:
         _emit(f"[2/6] Extracting decompilation & metadata with {rcfg.engine}...")
@@ -1412,43 +1609,15 @@ def reconstruct_binary(
             "WARNING: analysis.json has no metadata.sha256; target binding is unverified.",
         )
 
-    # Step 2: Toolchain forensics
-    build_profile = detect_build_profile(bp, engine_metadata=analysis.get("metadata") or {})
+    # Step 2: Refine toolchain profile with engine metadata if compiler was unknown
+    if build_profile.compiler_family == "unknown" and analysis.get("metadata"):
+        build_profile = detect_build_profile(bp, engine_metadata=analysis.get("metadata") or {})
+        compiler_candidates = candidate_profiles(build_profile, max_candidates=4)
     ws.log("reconstruct", f"Detected toolchain: {build_profile.as_dict()}")
     _emit(
         f"[3/6] Detected toolchain: {build_profile.compiler_family} ({build_profile.architecture}, "
         f"{'stripped' if build_profile.is_stripped else 'symbols present'})"
     )
-    compiler_candidates = candidate_profiles(build_profile, max_candidates=4)
-    if (
-        build_profile.language not in {"c", "cpp"}
-        and not rcfg.allow_non_c_reconstruction
-    ):
-        raise ValueError(
-            f"target language is {build_profile.language!r} "
-            f"({build_profile.compiler_family}); C source reconstruction is not "
-            "applicable. Use the language-specific extraction/decompilation path, "
-            "or pass --allow-non-c-reconstruction for an explicitly experimental draft."
-        )
-    if not rcfg.allow_packed_reconstruction:
-        from .packing_detect import detect_packing_file
-
-        packing = detect_packing_file(bp)
-        if packing.strength >= 0.5 and packing.family not in {"", "go-runtime", "dotnet-aot"}:
-            raise ValueError(
-                f"target appears packed/protected "
-                f"(family={packing.family!r}, strength={packing.strength:.2f}). "
-                "Refusing to reconstruct ciphertext; unpack/decrypt first or pass "
-                "--allow-packed-reconstruction for an explicitly experimental draft."
-            )
-    if not compiler_candidates and not rcfg.allow_unverified_drafts:
-        raise RuntimeError(
-            "No compatible C/C++ compiler for "
-            f"{build_profile.binary_format}/{build_profile.architecture}. "
-            "Install the matching cross-compiler (for PE i386: i686-w64-mingw32-gcc) "
-            "or pass --allow-unverified-drafts to write a drafts/ tree without "
-            "compile/behavioral verification."
-        )
     if compiler_candidates:
         ws.log(
             "reconstruct",
@@ -1525,24 +1694,6 @@ def reconstruct_binary(
     all_app_names = {str(f.get("name") or "") for f in ordered_funcs}
     _emit(f"[4/6] Selected {len(ordered_funcs)} application functions in bottom-up call-graph order (main={main_orig_name or 'none'})")
 
-    # Initialize the configured AI provider (Cloudflare default, local OpenAI-compatible optional)
-    client = ai_client or resolve_ai_provider(
-        provider=rcfg.provider,
-        model=rcfg.primary_model,
-        thinking=rcfg.thinking,
-        creds_file=rcfg.creds_file,
-        timeout=rcfg.request_timeout,
-        sse_wall_budget=rcfg.sse_wall_budget,
-        api_base=rcfg.api_base,
-        api_key_env=rcfg.api_key_env,
-        allow_remote=rcfg.allow_remote_ai,
-    )
-    if rcfg.max_cost_usd is not None and not isinstance(client, CloudflareAIClient):
-        raise ValueError(
-            "--max-cost-usd requires a provider that reports USD cost; "
-            "use --max-wall-seconds for OpenAI-compatible/local endpoints"
-        )
-
     header_state = ProjectHeaderState()
     # Pre-pass 0: Auto-infer POSIX/system headers from binary imports & recover ELF .data/.bss/.rodata globals
     import_names: list[str] = []
@@ -1596,10 +1747,41 @@ def reconstruct_binary(
         )
     # Pre-pass 2: C++ Object Flow Graph (CLASScanner) + OSS Control-Block Index (CENTRIS / SBridge)
     cpp_ofg_classes = recover_cpp_object_flow_graph(ordered_funcs)
+    cpp_ofg_hints_by_fn: dict[str, list[str]] = defaultdict(list)
+    if cpp_ofg_classes:
+        ofg_typedef_blocks: list[str] = []
+        for cls in cpp_ofg_classes:
+            cname = _sanitize_c_ident(cls.class_name, "RecoveredClass")
+            offs_hex = [hex(o) for o in cls.field_offsets]
+            for fn_nm in cls.constructor_funcs:
+                cpp_ofg_hints_by_fn[fn_nm].append(
+                    f"CLASScanner C++ OFG: constructor of `{cname}` (this-field offsets={offs_hex}, has_vtable={cls.has_vtable})"
+                )
+            for fn_nm in cls.destructor_funcs:
+                cpp_ofg_hints_by_fn[fn_nm].append(
+                    f"CLASScanner C++ OFG: destructor of `{cname}` (this-field offsets={offs_hex}, has_vtable={cls.has_vtable})"
+                )
+            for fn_nm in cls.method_funcs:
+                cpp_ofg_hints_by_fn[fn_nm].append(
+                    f"CLASScanner C++ OFG: method of `{cname}` (this-field offsets={offs_hex}, has_vtable={cls.has_vtable})"
+                )
+            if cls.field_offsets and cname not in header_state.defined_type_names:
+                ptr_sz = int((analysis.get("metadata") or {}).get("pointer_size") or 8)
+                fld_lines: list[str] = []
+                cur_off = 0
+                for off in sorted(set(cls.field_offsets)):
+                    if off > cur_off:
+                        fld_lines.append(f"    uint8_t _pad_{cur_off:x}[{off - cur_off}];")
+                    fld_lines.append(f"    uintptr_t field_0x{off:x};")
+                    cur_off = off + ptr_sz
+                ofg_typedef_blocks.append(
+                    f"typedef struct {cname} {{\n" + "\n".join(fld_lines) + f"\n}} {cname};"
+                )
+        if ofg_typedef_blocks:
+            header_state.add_types("\n\n".join(ofg_typedef_blocks))
+        ws.log("reconstruct", f"CLASScanner OFG recovered {len(cpp_ofg_classes)} C++ class candidate(s)")
     oss_index = OSSControlBlockIndex()
     oss_index.finalize_centris_unique()
-    if cpp_ofg_classes:
-        ws.log("reconstruct", f"CLASScanner OFG recovered {len(cpp_ofg_classes)} C++ class candidate(s)")
 
     # Pre-pass 3: Hardened & Stripped Production Binary Metadata (Go/Rust/Unwind/Mach-O + FLOSS/Crypto)
     go_meta = recover_go_metadata(bp)
@@ -1788,6 +1970,8 @@ def reconstruct_binary(
                 f"CENTRIS/SBridge OSS provenance hint: matches `{oss_hit.component}::{oss_hit.upstream_function}` "
                 f"({oss_hit.match_kind}, conf={oss_hit.confidence:.2f})"
             )
+        if orig_name in cpp_ofg_hints_by_fn:
+            extra_sota_hints.extend(cpp_ofg_hints_by_fn[orig_name][:4])
 
         routed_model, routed_thinking = select_model_for_complexity(
             halstead,
@@ -1917,6 +2101,7 @@ def reconstruct_binary(
 
             compile_ok = bool(win_compile and win_compile.ok and win_compile.output_binary) and not code_rejected
             compile_err = "rejected non-C model output" if code_rejected else ""
+            link_stubs_used = False
             if not compile_ok and not code_rejected:
                 cands = candidate_profiles(build_profile, max_candidates=1)
                 if cands:
@@ -1943,6 +2128,7 @@ def reconstruct_binary(
                             if retry.ok and retry.output_binary:
                                 win_compile = retry
                                 compile_ok = True
+                                link_stubs_used = True
                                 compile_err += (
                                     "\n[link stubs synthesized; semantic verification "
                                     "remains DRAFT]"
@@ -1960,7 +2146,7 @@ def reconstruct_binary(
             region_hint = ""
             sym_seed_count = 0
 
-            if compile_ok and win_compile and win_compile.output_binary:
+            if compile_ok and win_compile and win_compile.output_binary and not link_stubs_used:
                 sd_res = struct_results_by_bin.get(str(win_compile.output_binary))
                 if sd_res is None:
                     sd_res = diff_function_binaries(
@@ -2063,6 +2249,14 @@ def reconstruct_binary(
             behav_status = behav_res.status if behav_res else ("deferred_to_cli" if is_main else "not_run")
             behav_eq = bool(behav_res and behav_res.equivalent)
 
+            verification_caveats: list[str] = []
+            if link_stubs_used:
+                # Hard integrity invariant: link-stubbed artifacts MUST remain DRAFT!
+                struct_verified = False
+                behav_eq = False
+                behav_status = "stubbed_draft"
+                verification_caveats.append("link_stubs_used")
+
             badge = compute_trust_badge(
                 compiled=compile_ok,
                 structural_verified=struct_verified,
@@ -2070,10 +2264,11 @@ def reconstruct_binary(
                 behavioral_equivalent=behav_eq,
                 behavioral_status=behav_status,
                 vuln_erasure_detected=bool(vuln_erasure.erased),
+                link_stubs_used=link_stubs_used,
             )
 
             rank_tuple, d_scalar = compute_d_score(
-                compiled=compile_ok,
+                compiled=compile_ok and not link_stubs_used,
                 behavioral_equivalent=behav_eq,
                 behavioral_status=behav_status,
                 structural_verified=struct_verified,
@@ -2097,7 +2292,8 @@ def reconstruct_binary(
                 is_main=is_main,
                 trust_badge=badge,
                 compiled=compile_ok,
-                link_stubs_used="link stubs synthesized" in compile_err,
+                link_stubs_used=link_stubs_used,
+                verification_caveats=verification_caveats,
                 winning_compiler=win_compile.candidate.compiler if (win_compile and compile_ok) else "",
                 winning_flags=list(win_compile.candidate.flags) if (win_compile and compile_ok) else [],
                 structural_score=struct_score,
@@ -2155,12 +2351,32 @@ def reconstruct_binary(
             if resp is not None:
                 conversation.append({"role": "assistant", "content": ai_text})
 
+            def _resolve_entry_clean_name(parsed_clean: str, code_hint: str) -> str:
+                if not is_main:
+                    return _sanitize_c_ident(parsed_clean or orig_name, f"reconstructed_fn_{idx}")
+                if build_profile.binary_format == "pe":
+                    # Preserve Windows PE GUI WinMain/wWinMain — never clobber to `main`!
+                    stripped_orig = orig_name.lstrip("_").split("@", 1)[0]
+                    if stripped_orig in {"WinMain", "wWinMain"}:
+                        return stripped_orig
+                    if parsed_clean in {"WinMain", "wWinMain"}:
+                        return parsed_clean
+                    m_win = re.search(r"\b(wWinMain|WinMain)\s*\(", code_hint or "")
+                    if m_win:
+                        return m_win.group(1)
+                    if parsed_clean:
+                        return _sanitize_c_ident(parsed_clean, "main")
+                    if stripped_orig in {"main", "wmain"}:
+                        return stripped_orig
+                    return _sanitize_c_ident(orig_name, "main")
+                return "main"
+
             try:
                 parsed = extract_json_object(ai_text)
             except Exception:
                 code_fb = extract_code_block(ai_text)
                 parsed = {
-                    "clean_name": "main" if is_main else _sanitize_c_ident(orig_name, f"reconstructed_fn_{idx}"),
+                    "clean_name": _resolve_entry_clean_name("", code_fb or raw_decomp),
                     "prototype": "",
                     "types_and_structs": "",
                     "code": code_fb,
@@ -2170,9 +2386,9 @@ def reconstruct_binary(
                     "cli_test_cases": [],
                 }
 
-            raw_clean = "main" if is_main else _sanitize_c_ident(
-                str(parsed.get("clean_name") or orig_name),
-                f"reconstructed_fn_{idx}",
+            raw_clean = _resolve_entry_clean_name(
+                str(parsed.get("clean_name") or ""),
+                str(parsed.get("code") or raw_decomp),
             )
             if not is_main and raw_clean in used_clean_names and raw_clean != orig_name:
                 raw_clean = f"{raw_clean}_{idx}"
@@ -2481,7 +2697,12 @@ def reconstruct_binary(
                     except Exception:
                         rep_parsed = {"code": extract_code_block(rep_resp.content)}
                     repaired_code = _strip_leading_includes_and_dupes(str(rep_parsed.get("code") or ""))
-                    if repaired_code and re.search(r"\bint\s+main\s*\(", repaired_code):
+                    entry_def_re = (
+                        rf"\b{re.escape(main_fn_obj.clean_name)}\s*\("
+                        if main_fn_obj.clean_name in {"WinMain", "wWinMain"}
+                        else r"\bint\s+main\s*\("
+                    )
+                    if repaired_code and re.search(entry_def_re, repaired_code):
                         candidate_main = replace(
                             main_fn_obj, code=repaired_code, structural_verified=False,
                             structural_score=0.0, rounds_used=main_fn_obj.rounds_used + 1,
@@ -2539,6 +2760,7 @@ def reconstruct_binary(
                         behavioral_equivalent=cli_res.equivalent,
                         behavioral_status=cli_res.status,
                         vuln_erasure_detected=bool(fn.vuln_erasure_warnings),
+                        link_stubs_used=fn.link_stubs_used,
                     )
 
     # Generate reversible IDA/Ghidra write-back plan

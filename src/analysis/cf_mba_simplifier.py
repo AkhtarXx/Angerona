@@ -508,21 +508,102 @@ def simplify_decompiler_predicates(code: str) -> tuple[str, int]:
 # 3. rev.ng Combing + SAILR Bounded Tail-Exit Goto Elimination
 # --------------------------------------------------------------------------- #
 
+def _brace_stats_outside_literals(code: str) -> tuple[int, int, bool]:
+    """Return ``(open_braces, close_braces, never_negative)`` ignoring comments/strings."""
+    opens = 0
+    closes = 0
+    depth = 0
+    never_neg = True
+    i = 0
+    n = len(code)
+    in_str: str | None = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+            i += 1
+            continue
+        if in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_cmt = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_blk_cmt = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            opens += 1
+            depth += 1
+        elif ch == "}":
+            closes += 1
+            depth -= 1
+            if depth < 0:
+                never_neg = False
+        i += 1
+    return opens, closes, never_neg
+
+
+def _line_brace_delta(line: str) -> tuple[int, int]:
+    """Return ``(delta, min_delta)`` of brace depth across one C line outside literals/comments."""
+    no_cmt = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", line)
+    no_lit = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', no_cmt)
+    d = 0
+    min_d = 0
+    for ch in no_lit:
+        if ch == "{":
+            d += 1
+        elif ch == "}":
+            d -= 1
+            if d < min_d:
+                min_d = d
+    return d, min_d
+
+
 def bounded_comb_gotos(code: str, *, max_dup_lines: int = 3) -> tuple[str, int]:
     """Eliminate spurious forward tail-exit ``goto``s via bounded duplication (`rev.ng` + `SAILR`).
 
     Only replaces forward jumps to a small terminal exit block (`return ...;` with
-    <= ``max_dup_lines`` lines and no internal labels/loops). Preserves all backward
-    (loop) gotos and complex multi-statement jump targets to avoid code bloat (`SAILR`).
+    <= ``max_dup_lines`` lines, strictly balanced `{`/`}` depth == 0, and no internal
+    labels/loops). Preserves all backward (loop) gotos and complex/nested jump targets
+    to avoid code bloat (`SAILR`) and syntax corruption. Aborts and returns input
+    unchanged if overall `{`/`}` balance diverges.
     """
-    lines = (code or "").splitlines()
-    if not lines or "goto " not in (code or ""):
-        return code or "", 0
+    src = code or ""
+    lines = src.splitlines()
+    if not lines or "goto " not in src:
+        return src, 0
+
+    orig_o, orig_c, orig_ok = _brace_stats_outside_literals(src)
 
     label_def_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$")
     goto_stmt_re = re.compile(r"^(\s*)goto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$")
+    _control_open_re = re.compile(r"^\s*(?:if|else|switch|for|while|do)\b")
 
     # Find terminal labels near end of function whose body is <= max_dup_lines ending in `return`
+    # AND maintains strictly balanced brace depth (depth >= 0 throughout, depth == 0 at `return`).
     tail_blocks: dict[str, tuple[int, list[str]]] = {}  # label -> (label_line_idx, body_lines)
     for i, ln in enumerate(lines):
         m = label_def_re.match(ln)
@@ -531,24 +612,39 @@ def bounded_comb_gotos(code: str, *, max_dup_lines: int = 3) -> tuple[str, int]:
         lbl = m.group(1)
         body: list[str] = []
         valid_tail = False
+        depth = 0
         for j in range(i + 1, min(len(lines), i + 1 + max_dup_lines + 2)):
             s = lines[j].strip()
             if not s:
                 continue
-            if s == "}":
+            if s == "}" and depth == 0:
                 break
             if label_def_re.match(lines[j]) or "goto " in s:
                 valid_tail = False
                 break
+            delta, min_delta = _line_brace_delta(s)
+            if depth + min_delta < 0:
+                valid_tail = False
+                break
+            # Reject unbraced conditional headers right before a return (e.g. `if (c) return x;`)
+            # when they do not terminate unconditionally on a single balanced line.
+            if depth == 0 and _control_open_re.match(s):
+                valid_tail = False
+                break
+            depth += delta
             body.append(s)
             if s.startswith("return"):
-                valid_tail = len(body) <= max_dup_lines
+                if depth == 0 and len(body) <= max_dup_lines:
+                    bo, bc, bok = _brace_stats_outside_literals("\n".join(body))
+                    valid_tail = (bo == bc and bok)
+                else:
+                    valid_tail = False
                 break
-        if valid_tail and body:
+        if valid_tail and body and depth == 0:
             tail_blocks[lbl] = (i, body)
 
     if not tail_blocks:
-        return code or "", 0
+        return src, 0
 
     combed = 0
     out_lines: list[str] = []
@@ -576,20 +672,139 @@ def bounded_comb_gotos(code: str, *, max_dup_lines: int = 3) -> tuple[str, int]:
             if m and m.group(1) in tail_blocks and remaining_refs.get(m.group(1), 0) == 0:
                 continue
             final_lines.append(ln)
-        return "\n".join(final_lines), combed
+        result = "\n".join(final_lines)
+        res_o, res_c, res_ok = _brace_stats_outside_literals(result)
+        # Strict brace-balance safety guard: refuse/rollback any rewrite that breaks `{`/`}` balance!
+        if (res_o - res_c) != (orig_o - orig_c) or (orig_ok and not res_ok):
+            return src, 0
+        return result, combed
 
-    return code or "", 0
+    return src, 0
+
+
+_ASSIGN_OR_RET_RE = re.compile(
+    r"^(\s*(?:(?:[A-Za-z_][A-Za-z0-9_\s\*]*?\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*|return\s+))"
+    r"([^;{}\n]+)"
+    r"(;\s*)$"
+)
+_C_ONLY_EXPR_DISALLOW_RE = re.compile(
+    r"(?:->|\.|\[|\]|\?|:|&&|\|\||==|!=|<=|>=|<|>|,|\"|'|sizeof\b|\+\+|--|/|%|>>|\b[A-Za-z_][A-Za-z0-9_]*\s*\()"
+)
+_BITWISE_OP_RE = re.compile(r"[\^&|~]")
+_ARITH_OP_RE = re.compile(r"[+\-*]")
+_ALLOWED_MBA_AST_NODES = (
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Constant, ast.Load,
+    ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift,
+    ast.Invert, ast.USub, ast.UAdd,
+)
+
+
+def simplify_simba_gamba_statements(
+    code: str,
+    *,
+    max_exprs: int = 32,
+) -> tuple[str, int, list[str]]:
+    """Apply bounded, formally verified SiMBA/GAMBA simplification to pure-expression statements.
+
+    Scans assignment and `return` RHS expressions containing a bitwise+arithmetic mix,
+    runs `gamba_simplify_mba` (which applies `SiMBA` linear truth-table decomposition
+    first and `GAMBA` non-linear/masked subtree isolation second), and only substitutes
+    when equivalence is verified, expression length strictly shrinks, and C syntax/brace
+    balance is preserved.
+    """
+    src = code or ""
+    if not src or not (_BITWISE_OP_RE.search(src) and _ARITH_OP_RE.search(src)):
+        return src, 0, []
+
+    orig_o, orig_c, orig_ok = _brace_stats_outside_literals(src)
+    rewrites = 0
+    methods_used: list[str] = []
+    attempted = 0
+    out_lines: list[str] = []
+
+    for ln in src.splitlines():
+        if attempted >= max_exprs:
+            out_lines.append(ln)
+            continue
+        m = _ASSIGN_OR_RET_RE.match(ln)
+        if not m:
+            out_lines.append(ln)
+            continue
+        prefix, raw_rhs, suffix = m.group(1), m.group(2).strip(), m.group(3)
+        if (
+            len(raw_rhs) < 10
+            or len(raw_rhs) > 240
+            or not (_BITWISE_OP_RE.search(raw_rhs) and _ARITH_OP_RE.search(raw_rhs))
+            or _C_ONLY_EXPR_DISALLOW_RE.search(raw_rhs)
+        ):
+            out_lines.append(ln)
+            continue
+
+        # Parse strictly as a pure bit-vector Python AST (rejects C casts, calls, floats, etc.)
+        py_rhs = re.sub(r"\b(\d+|0[xX][0-9a-fA-F]+)[uUlL]+\b", r"\1", raw_rhs)
+        try:
+            tree = ast.parse(py_rhs, mode="eval")
+        except SyntaxError:
+            out_lines.append(ln)
+            continue
+        if not all(isinstance(node, _ALLOWED_MBA_AST_NODES) for node in ast.walk(tree)):
+            out_lines.append(ln)
+            continue
+        if any(isinstance(node, ast.Constant) and not isinstance(node.value, int) for node in ast.walk(tree)):
+            out_lines.append(ln)
+            continue
+        vars_used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        if not (1 <= len(vars_used) <= 4):
+            out_lines.append(ln)
+            continue
+
+        attempted += 1
+        max_const = max(
+            (abs(int(node.value)) for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, int)),
+            default=0,
+        )
+        bits = 64 if max_const > 0xFFFFFFFF else 32
+        simp, method = gamba_simplify_mba(raw_rhs, bits=bits)
+        if (
+            method.startswith(("simba_", "gamba_"))
+            and "unverified" not in method
+            and simp != raw_rhs
+            and len(simp) < len(raw_rhs)
+        ):
+            out_lines.append(f"{prefix}{simp}{suffix}")
+            rewrites += 1
+            if method not in methods_used:
+                methods_used.append(method)
+        else:
+            out_lines.append(ln)
+
+    if rewrites == 0:
+        return src, 0, []
+
+    result = "\n".join(out_lines)
+    res_o, res_c, res_ok = _brace_stats_outside_literals(result)
+    if (res_o - res_c) != (orig_o - orig_c) or (orig_ok and not res_ok):
+        return src, 0, []
+    return result, rewrites, methods_used
 
 
 def run_cf_mba_simplification(code: str) -> SimplificationReport:
-    """Run the full pre-LLM simplification pipeline: ProMBA/Xyntia -> dewolf -> Combing/SAILR."""
-    s1, mba_n, methods = simplify_mba_expressions(code)
+    """Run the full pre-LLM simplification pipeline: SiMBA/GAMBA -> ProMBA -> dewolf -> Combing/SAILR."""
+    # Run global algebraic SiMBA/GAMBA before local regex rules so cross-term cancellations
+    # (e.g. `(x | y) + (x & y) + (y ^ z) + 2*(y & z) - 2*y -> (x + z)`) collapse in one step.
+    s0, sg_n, sg_methods = simplify_simba_gamba_statements(code)
+    s1, mba_n, methods = simplify_mba_expressions(s0)
+    total_mba = sg_n + mba_n
+    all_methods = list(sg_methods)
+    for m in methods:
+        if m not in all_methods:
+            all_methods.append(m)
     s2, pred_n = simplify_decompiler_predicates(s1)
     s3, comb_n = bounded_comb_gotos(s2)
     return SimplificationReport(
         code=s3,
-        mba_rewrites=mba_n,
-        mba_proof_methods=methods,
+        mba_rewrites=total_mba,
+        mba_proof_methods=all_methods,
         predicate_rewrites=pred_n,
         combed_gotos=comb_n,
     )
