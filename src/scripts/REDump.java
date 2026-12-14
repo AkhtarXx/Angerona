@@ -23,6 +23,15 @@ import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.address.AddressRange;
 import ghidra.program.model.address.AddressRangeIterator;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeConflictHandler;
+import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.FunctionDefinitionDataType;
+import ghidra.program.model.data.IntegerDataType;
+import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
@@ -31,12 +40,16 @@ import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Parameter;
+import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.FlowType;
+import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolTable;
@@ -46,7 +59,11 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -56,9 +73,12 @@ public class REDump extends GhidraScript {
     private int decompTimeout = 45;
     private int maxStrings = 8000;
     private int maxDecompiledChars = 60000;
+    private int maxDisasmInstructionsPerFunc = 2500;
     private boolean restrictedMode = false;
     private String rangeAuthoritySha256 = "";
     private List<AddressRange> allowedRanges = new ArrayList<>();
+    private DataType cachedJniEnvPtrType = null;
+    private DataType cachedJavaVmPtrType = null;
 
     private static class PrefixOffsetRecord {
         Address pointerAddress;
@@ -108,6 +128,14 @@ public class REDump extends GhidraScript {
 
     @Override
     public void run() throws Exception {
+        String envTimeout = System.getenv("ANGERONA_GHIDRA_DECOMP_TIMEOUT");
+        if (envTimeout != null && !envTimeout.trim().isEmpty()) {
+            try {
+                int parsed = Integer.parseInt(envTimeout.trim());
+                decompTimeout = Math.max(5, Math.min(300, parsed));
+            } catch (NumberFormatException ignore) {}
+        }
+
         String[] args = getScriptArgs();
         String outPath = args.length > 0 ? args[0] : "redump.json";
         String mode = args.length > 1 ? args[1].toLowerCase() : "meta";
@@ -137,7 +165,14 @@ public class REDump extends GhidraScript {
             if (decompile && args.length > 2) {
                 try { maxFuncs = Integer.parseInt(args[2]); } catch (NumberFormatException ignore) {}
             }
-            json = buildProgramJson(decompile, maxFuncs);
+            List<String> targetFunctions = new ArrayList<>();
+            if (decompile && args.length > 3 && args[3] != null && !args[3].trim().isEmpty()) {
+                for (String tok : args[3].split(",")) {
+                    String trimmed = tok.trim();
+                    if (!trimmed.isEmpty()) targetFunctions.add(trimmed);
+                }
+            }
+            json = buildProgramJson(decompile, maxFuncs, targetFunctions);
         }
 
         try (Writer w = new OutputStreamWriter(new FileOutputStream(outPath), StandardCharsets.UTF_8)) {
@@ -148,14 +183,14 @@ public class REDump extends GhidraScript {
 
     // ----------------------------------------------------------------- program
 
-    private String buildProgramJson(boolean decompile, int maxFuncs) throws Exception {
+    private String buildProgramJson(boolean decompile, int maxFuncs, List<String> targetFunctions) throws Exception {
         List<String> top = new ArrayList<>();
         top.add(kv("schema", q("angerona/1")));
         top.add(kv("mode", q(restrictedMode ? "restricted_meta" : (decompile ? "full" : "meta"))));
         top.add(kv("range_authority_sha256", restrictedMode ? q(rangeAuthoritySha256) : "null"));
         top.add(kv("metadata", metadataObj()));
         top.add(kv("memory", memoryArr()));
-        top.add(kv("functions", functionsArr(decompile, maxFuncs)));
+        top.add(kv("functions", functionsArr(decompile, maxFuncs, targetFunctions)));
         top.add(kv("strings", restrictedMode ? "[]" : stringsArr()));
         top.add(kv("imports", importsArr()));
         top.add(kv("exports", exportsArr()));
@@ -279,18 +314,287 @@ public class REDump extends GhidraScript {
         return arr(items);
     }
 
-    private String functionsArr(boolean decompile, int maxFuncs) throws Exception {
+    private int functionPriorityTier(Function fn) {
+        String name = nz(fn.getName());
+        if (name.equals("main") || name.equals("_main") || name.equals("WinMain")
+            || name.equals("wWinMain") || name.equals("DllMain")
+            || name.equals("JNI_OnLoad") || name.startsWith("Java_")) {
+            return 0;
+        }
+        if (fn.isThunk() || fn.isExternal()) {
+            return 4;
+        }
+        if (name.startsWith("_start") || name.startsWith("_init") || name.startsWith("_fini")
+            || name.startsWith("__libc") || name.startsWith("__scrt")
+            || name.startsWith("__do_global") || name.startsWith("frame_dummy")
+            || name.startsWith("register_tm_clones") || name.startsWith("deregister_tm_clones")
+            || name.startsWith("__cxa_") || name.startsWith("_GLOBAL__")
+            || name.startsWith("runtime.") || name.startsWith("internal.")
+            || name.startsWith("core::") || name.startsWith("alloc::")
+            || name.startsWith("std::") || name.startsWith("thunk_")) {
+            return 3;
+        }
+        if (name.startsWith("FUN_") || name.startsWith("sub_")) {
+            return fn.getBody().getNumAddresses() >= 16 ? 2 : 3;
+        }
+        return 1;
+    }
+
+    private Function resolveOrCreateTargetFunction(String target) {
+        Function fn = resolveFunction(target);
+        if (fn != null) return fn;
+        if (target == null || target.isEmpty()) return null;
+
+        // Try suffix match for namespaced Go/C++/Rust symbols (e.g. main.check)
+        FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
+        while (it.hasNext()) {
+            Function cand = it.next();
+            if (restrictedMode && !isAllowed(cand.getEntryPoint())) continue;
+            String nm = nz(cand.getName());
+            if (nm.endsWith("::" + target) || nm.endsWith("." + target)) {
+                return cand;
+            }
+        }
+
+        // If target is a valid executable hex address without a function yet
+        // (common in stripped Go/Rust/firmware targets), disassemble & create it.
+        if (target.startsWith("0x") || target.matches("[0-9a-fA-F]{4,}")) {
+            try {
+                Address a = currentProgram.getAddressFactory().getAddress(target.replaceFirst("^0x", ""));
+                if (a != null && (!restrictedMode || isAllowed(a))) {
+                    MemoryBlock blk = currentProgram.getMemory().getBlock(a);
+                    if (blk != null && blk.isExecute()) {
+                        DisassembleCommand dis = new DisassembleCommand(a, null, true);
+                        dis.applyTo(currentProgram, monitor);
+                        Function created = getFunctionAt(a);
+                        if (created == null) {
+                            created = createFunction(a, null);
+                        }
+                        if (created != null) return created;
+                    }
+                }
+            } catch (Throwable ignore) {}
+        }
+        return null;
+    }
+
+    private DataType ensureJniEnvPtrType() {
+        if (cachedJniEnvPtrType != null) return cachedJniEnvPtrType;
+        try {
+            DataTypeManager dtm = currentProgram.getDataTypeManager();
+            int ptrSize = currentProgram.getDefaultPointerSize();
+            if (ptrSize != 4 && ptrSize != 8) return null;
+            CategoryPath cat = new CategoryPath("/JNI");
+            StructureDataType iface = new StructureDataType(cat, "JNINativeInterface", 232 * ptrSize, dtm);
+            Map<Integer, String> slots = new HashMap<>();
+            slots.put(4, "GetVersion");
+            slots.put(5, "DefineClass");
+            slots.put(6, "FindClass");
+            slots.put(13, "Throw");
+            slots.put(14, "ThrowNew");
+            slots.put(15, "ExceptionOccurred");
+            slots.put(17, "ExceptionClear");
+            slots.put(21, "NewGlobalRef");
+            slots.put(22, "DeleteGlobalRef");
+            slots.put(23, "DeleteLocalRef");
+            slots.put(31, "GetObjectClass");
+            slots.put(33, "GetMethodID");
+            slots.put(34, "CallObjectMethod");
+            slots.put(94, "GetFieldID");
+            slots.put(95, "GetObjectField");
+            slots.put(113, "GetStaticMethodID");
+            slots.put(114, "CallStaticObjectMethod");
+            slots.put(144, "GetStaticFieldID");
+            slots.put(145, "GetStaticObjectField");
+            slots.put(163, "NewString");
+            slots.put(164, "GetStringLength");
+            slots.put(165, "GetStringChars");
+            slots.put(166, "ReleaseStringChars");
+            slots.put(167, "NewStringUTF");
+            slots.put(168, "GetStringUTFLength");
+            slots.put(169, "GetStringUTFChars");
+            slots.put(170, "ReleaseStringUTFChars");
+            slots.put(171, "GetArrayLength");
+            slots.put(172, "NewObjectArray");
+            slots.put(173, "GetObjectArrayElement");
+            slots.put(174, "SetObjectArrayElement");
+            slots.put(176, "NewByteArray");
+            slots.put(184, "GetByteArrayElements");
+            slots.put(192, "ReleaseByteArrayElements");
+            slots.put(200, "GetByteArrayRegion");
+            slots.put(208, "SetByteArrayRegion");
+            slots.put(215, "RegisterNatives");
+            slots.put(216, "UnregisterNatives");
+            slots.put(219, "GetJavaVM");
+            slots.put(228, "ExceptionCheck");
+
+            DataType voidPtr = new PointerDataType(VoidDataType.dataType, ptrSize, dtm);
+            for (Map.Entry<Integer, String> e : slots.entrySet()) {
+                String slotName = e.getValue();
+                FunctionDefinitionDataType fdef = new FunctionDefinitionDataType(cat, "JNI_" + slotName, dtm);
+                if (slotName.contains("Length") || slotName.equals("GetVersion")
+                    || slotName.equals("RegisterNatives") || slotName.equals("UnregisterNatives")
+                    || slotName.equals("Throw") || slotName.equals("ThrowNew")
+                    || slotName.equals("GetJavaVM") || slotName.equals("ExceptionCheck")) {
+                    fdef.setReturnType(IntegerDataType.dataType);
+                } else if (slotName.startsWith("Release") || slotName.startsWith("Delete")
+                    || slotName.equals("ExceptionClear") || slotName.startsWith("Set")
+                    || slotName.endsWith("Region")) {
+                    fdef.setReturnType(VoidDataType.dataType);
+                } else {
+                    fdef.setReturnType(voidPtr);
+                }
+                DataType resolvedFdef = dtm.addDataType(fdef, DataTypeConflictHandler.REPLACE_HANDLER);
+                DataType fnPtr = new PointerDataType(resolvedFdef, ptrSize, dtm);
+                iface.replaceAtOffset(e.getKey() * ptrSize, fnPtr, ptrSize, slotName, "");
+            }
+            DataType resolvedIface = dtm.addDataType(iface, DataTypeConflictHandler.REPLACE_HANDLER);
+            DataType jniEnv = new PointerDataType(resolvedIface, ptrSize, dtm);
+            cachedJniEnvPtrType = new PointerDataType(jniEnv, ptrSize, dtm);
+        } catch (Throwable ignored) {
+            cachedJniEnvPtrType = null;
+        }
+        return cachedJniEnvPtrType;
+    }
+
+    private DataType ensureJavaVmPtrType() {
+        if (cachedJavaVmPtrType != null) return cachedJavaVmPtrType;
+        try {
+            DataTypeManager dtm = currentProgram.getDataTypeManager();
+            int ptrSize = currentProgram.getDefaultPointerSize();
+            if (ptrSize != 4 && ptrSize != 8) return null;
+            CategoryPath cat = new CategoryPath("/JNI");
+            StructureDataType iface = new StructureDataType(cat, "JNIInvokeInterface", 8 * ptrSize, dtm);
+            Map<Integer, String> slots = new HashMap<>();
+            slots.put(3, "DestroyJavaVM");
+            slots.put(4, "AttachCurrentThread");
+            slots.put(5, "DetachCurrentThread");
+            slots.put(6, "GetEnv");
+            slots.put(7, "AttachCurrentThreadAsDaemon");
+            for (Map.Entry<Integer, String> e : slots.entrySet()) {
+                FunctionDefinitionDataType fdef = new FunctionDefinitionDataType(cat, "JNI_" + e.getValue(), dtm);
+                fdef.setReturnType(IntegerDataType.dataType);
+                DataType resolvedFdef = dtm.addDataType(fdef, DataTypeConflictHandler.REPLACE_HANDLER);
+                DataType fnPtr = new PointerDataType(resolvedFdef, ptrSize, dtm);
+                iface.replaceAtOffset(e.getKey() * ptrSize, fnPtr, ptrSize, e.getValue(), "");
+            }
+            DataType resolvedIface = dtm.addDataType(iface, DataTypeConflictHandler.REPLACE_HANDLER);
+            DataType javaVm = new PointerDataType(resolvedIface, ptrSize, dtm);
+            cachedJavaVmPtrType = new PointerDataType(javaVm, ptrSize, dtm);
+        } catch (Throwable ignored) {
+            cachedJavaVmPtrType = null;
+        }
+        return cachedJavaVmPtrType;
+    }
+
+    private void applyJniSignaturesIfApplicable(DecompInterface decomp, Function fn) {
+        if (fn == null || fn.isThunk() || fn.isExternal()) return;
+        String name = nz(fn.getName());
+        boolean isJavaExport = name.startsWith("Java_");
+        boolean isJniOnLoad = name.equals("JNI_OnLoad");
+        if (!isJavaExport && !isJniOnLoad) return;
+        try {
+            DataType firstParamType = isJavaExport ? ensureJniEnvPtrType() : ensureJavaVmPtrType();
+            if (firstParamType == null) return;
+            String firstParamName = isJavaExport ? "env" : "vm";
+
+            // If Ghidra has not yet committed auto-discovered parameters for this
+            // stripped JNI function, run a quick decompile probe & commit them first
+            // so we preserve jobject / jbyteArray / extra arguments when retyping param 0.
+            if (fn.getParameterCount() == 0 && decomp != null) {
+                DecompileResults probe = decomp.decompileFunction(fn, Math.min(decompTimeout, 15), monitor);
+                if (probe != null && probe.decompileCompleted()) {
+                    HighFunction hf = probe.getHighFunction();
+                    if (hf != null) {
+                        HighFunctionDBUtil.commitParamsToDatabase(
+                            hf,
+                            true,
+                            HighFunctionDBUtil.ReturnCommitOption.COMMIT,
+                            SourceType.ANALYSIS
+                        );
+                    }
+                }
+            }
+
+            if (fn.getParameterCount() >= 1) {
+                Parameter p0 = fn.getParameter(0);
+                p0.setDataType(firstParamType, SourceType.USER_DEFINED);
+                p0.setName(firstParamName, SourceType.USER_DEFINED);
+                if (isJavaExport && fn.getParameterCount() >= 2) {
+                    Parameter p1 = fn.getParameter(1);
+                    if (p1.getName().startsWith("param_")) {
+                        p1.setName("thiz", SourceType.USER_DEFINED);
+                    }
+                }
+            } else {
+                ParameterImpl p0 = new ParameterImpl(firstParamName, firstParamType, currentProgram);
+                fn.replaceParameters(
+                    Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
+                    true,
+                    SourceType.USER_DEFINED,
+                    p0
+                );
+            }
+        } catch (Throwable ignored) {
+            // Best-effort typing hint; never fail program export.
+        }
+    }
+
+    private String functionsArr(boolean decompile, int maxFuncs, List<String> targetFunctions) throws Exception {
         List<String> items = new ArrayList<>();
         DecompInterface decomp = null;
         if (decompile) {
             decomp = new DecompInterface();
             decomp.openProgram(currentProgram);
         }
-        int decompiled = 0;
+
+        boolean hasExplicitTargets = targetFunctions != null && !targetFunctions.isEmpty();
+        Set<Address> toDecompile = new LinkedHashSet<>();
+
+        if (decompile && hasExplicitTargets) {
+            for (String target : targetFunctions) {
+                Function matched = resolveOrCreateTargetFunction(target);
+                if (matched != null && !matched.isThunk() && !matched.isExternal()) {
+                    toDecompile.add(matched.getEntryPoint());
+                    if (maxFuncs > 0 && toDecompile.size() >= maxFuncs) break;
+                }
+            }
+        }
+
+        List<Function> allFunctions = new ArrayList<>();
         FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
         while (it.hasNext() && !monitor.isCancelled()) {
             Function fn = it.next();
             if (restrictedMode && !isAllowed(fn.getEntryPoint())) continue;
+            allFunctions.add(fn);
+        }
+
+        int internalCount = allFunctions.size();
+        boolean emitDisassembly = maxFuncs > 0 || hasExplicitTargets || internalCount <= 500;
+
+        if (decompile && !hasExplicitTargets) {
+            List<Function> prioritized = new ArrayList<>();
+            for (Function fn : allFunctions) {
+                if (!fn.isThunk() && !fn.isExternal()) {
+                    prioritized.add(fn);
+                }
+            }
+            prioritized.sort(
+                Comparator.comparingInt(this::functionPriorityTier)
+                    .thenComparing(Function::getEntryPoint)
+            );
+            int limit = maxFuncs > 0 ? Math.min(maxFuncs, prioritized.size()) : prioritized.size();
+            for (int i = 0; i < limit; i++) {
+                toDecompile.add(prioritized.get(i).getEntryPoint());
+            }
+        }
+
+        for (Function fn : allFunctions) {
+            if (monitor.isCancelled()) break;
+            boolean shouldDecompile = decompile && toDecompile.contains(fn.getEntryPoint());
+            if (shouldDecompile) {
+                applyJniSignaturesIfApplicable(decomp, fn);
+            }
             List<String> f = new ArrayList<>();
             f.add(kvs("name", fn.getName()));
             f.add(kvs("entry", fn.getEntryPoint().toString()));
@@ -317,18 +621,14 @@ public class REDump extends GhidraScript {
             f.add(kv("callers", nameSetArr(safeCallers(fn))));
             f.add(kv("xrefs_to", xrefsArr(fn.getEntryPoint())));
 
-            if (decompile && (maxFuncs <= 0 || decompiled < maxFuncs) && !fn.isThunk() && !fn.isExternal()) {
+            if (shouldDecompile) {
                 String c = decompileC(decomp, fn, false);
                 if (c != null) {
                     f.add(kvs("decompiled", restrictedText(c)));
                     f.add(kvb("decompilation_complete", decompilationSucceeded(c)));
-                    decompiled++;
                 }
-                // Full 20k-function exports intentionally omit instruction text
-                // (size); selected/key-function exports include it so CFGSpine
-                // has real instruction nodes instead of synthetic C-line blocks.
-                if (maxFuncs > 0) {
-                    f.add(kv("disassembly", disassemblyArr(fn)));
+                if (emitDisassembly) {
+                    f.add(kv("disassembly", disassemblyArrBounded(fn, maxDisasmInstructionsPerFunc)));
                 }
             }
             items.add(obj(f));
@@ -1590,6 +1890,11 @@ public class REDump extends GhidraScript {
             top.add(kv("available_hint", q("use list_functions to see names/addresses")));
             return obj(top);
         }
+        DecompInterface decomp = new DecompInterface();
+        decomp.openProgram(currentProgram);
+        applyJniSignaturesIfApplicable(decomp, fn);
+        String c = decompileC(decomp, fn, true);
+        decomp.dispose();
         top.add(kvs("name", fn.getName()));
         top.add(kvs("entry", fn.getEntryPoint().toString()));
         top.add(kvn("size", fn.getBody().getNumAddresses()));
@@ -1599,11 +1904,6 @@ public class REDump extends GhidraScript {
         top.add(kv("callees", nameSetArr(safeCalled(fn))));
         top.add(kv("callers", nameSetArr(safeCallers(fn))));
         top.add(kv("xrefs_to", xrefsArr(fn.getEntryPoint())));
-
-        DecompInterface decomp = new DecompInterface();
-        decomp.openProgram(currentProgram);
-        String c = decompileC(decomp, fn, true);
-        decomp.dispose();
         top.add(kvs("decompiled", restrictedText(nz(c))));
         top.add(kvb("decompilation_complete", decompilationSucceeded(c)));
 
@@ -1619,6 +1919,10 @@ public class REDump extends GhidraScript {
     }
 
     private String disassemblyArr(Function fn) {
+        return disassemblyArrBounded(fn, 0);
+    }
+
+    private String disassemblyArrBounded(Function fn, int maxInstructions) {
         List<String> items = new ArrayList<>();
         Listing listing = currentProgram.getListing();
         InstructionIterator ii = listing.getInstructions(fn.getBody(), true);
@@ -1638,6 +1942,7 @@ public class REDump extends GhidraScript {
             f.add(kvs("text", restrictedText(in.toString())));
             f.add(kvn("size", in.getLength()));
             items.add(obj(f));
+            if (maxInstructions > 0 && items.size() >= maxInstructions) break;
         }
         return arr(items);
     }

@@ -147,44 +147,86 @@ class ProgressTimeoutExpired(subprocess.TimeoutExpired):
 
 
 def _terminate_process_group(process: subprocess.Popen[Any]) -> int:
-    """Terminate the exact progress-run process group and reap its leader."""
+    """Terminate the entire owned process group (leader + grandchildren) and reap."""
 
     if os.name != "posix":
-        # Native Windows has no killpg. This is a bounded child-process cleanup;
-        # Linux remains required for process-group resource/isolation guarantees.
+        # On Windows, tools like analyzeHeadless.bat spawn cmd.exe -> java.exe.
+        # Use taskkill /F /T to terminate the entire child process tree cleanly,
+        # falling back to terminate()/kill() if taskkill is unavailable.
         if process.poll() is None:
-            process.terminate()
+            if os.name == "nt" and getattr(process, "pid", 0):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
         try:
             return int(process.wait(timeout=5))
         except subprocess.TimeoutExpired:
-            process.kill()
+            try:
+                process.kill()
+            except OSError:
+                pass
             return int(process.wait(timeout=5))
 
+    pgid = process.pid
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+
+    returncode: int | None = None
     try:
-        return int(process.wait(timeout=5))
+        returncode = int(process.wait(timeout=3))
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         try:
-            return int(process.wait(timeout=5))
+            returncode = int(process.wait(timeout=5))
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
-                f"subprocess group leader {process.pid} could not be reaped after SIGKILL"
+                f"subprocess group leader {pgid} could not be reaped after SIGKILL"
             ) from exc
+
+    # Even after the shell leader exits on SIGTERM (e.g. bash analyzeHeadless),
+    # grandchild JVMs (`java`) may ignore SIGTERM and stay alive in the process
+    # group. Check the group and SIGKILL any remaining descendants!
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            break
+        if time.monotonic() >= deadline:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            break
+        time.sleep(0.05)
+
+    return returncode
 
 
 def _managed_run(*popenargs: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
     """``subprocess.run`` semantics with an owned, bounded process group.
 
     Python's stock ``run(timeout=...)`` kills only the immediate child.  Tools
-    such as JADX, Apktool and IDA launch JVM/native descendants, so a timed-out
-    parent can otherwise leave the expensive analysis running in the
+    such as JADX, Apktool, Ghidra and IDA launch JVM/native descendants, so a
+    timed-out parent can otherwise leave the expensive analysis running in the
     background.  This helper owns a new session, terminates the whole group and
     always drains/reaps the leader before returning or re-raising.
     """
@@ -204,24 +246,33 @@ def _managed_run(*popenargs: Any, **kwargs: Any) -> subprocess.CompletedProcess[
         kwargs["stderr"] = subprocess.PIPE
     # Callers cannot place a monitored command into somebody else's group.
     kwargs["start_new_session"] = True
+    if os.name == "nt":
+        create_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_pg:
+            kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | create_pg
     process = subprocess.Popen(*popenargs, **kwargs)
     try:
         stdout, stderr = process.communicate(input_data, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         _terminate_process_group(process)
-        stdout, stderr = process.communicate(timeout=5)
-        exc.stdout = stdout
-        exc.stderr = stderr
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+            exc.stdout = stdout
+            exc.stderr = stderr
+        except subprocess.TimeoutExpired:
+            # Close inherited pipe FDs if a rogue descendant survived somehow
+            for stream in (process.stdout, process.stderr, process.stdin):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
         raise exc
     except BaseException:
         # Cancellation (including a test deadline or KeyboardInterrupt) must not
         # abandon a JVM/native child while the parent unwinds.
         if process.poll() is None:
-            if os.name == "posix":
-                _terminate_process_group(process)
-            else:
-                process.kill()
-                process.wait(timeout=5)
+            _terminate_process_group(process)
         raise
     result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     if check:
@@ -332,6 +383,7 @@ def observed_progress_run(
     max_output_items: int | None = None,
     min_free_bytes: int | None = None,
     cpu_is_progress: bool = True,
+    ignore_cpu_after_idle_output: bool = False,
     **popen_kwargs: Any,
 ) -> ProgressRunResult:
     """Run while output grows; stop only on inactivity or an absolute ceiling.
@@ -406,6 +458,7 @@ def observed_progress_run(
 
     started = time.monotonic()
     last_progress = started
+    last_output_progress = started
     progress_bytes, progress_items, progress_mtime_ns = _progress_measure(progress)
     progress_events = 0
     last_ledger_progress = started
@@ -416,6 +469,10 @@ def observed_progress_run(
     resource_roots = [Path(item) for item in resource_paths]
     last_resource_check = 0.0
     popen_kwargs["start_new_session"] = True
+    if os.name == "nt":
+        create_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_pg:
+            popen_kwargs["creationflags"] = int(popen_kwargs.get("creationflags", 0)) | create_pg
     try:
         process = subprocess.Popen(args, **popen_kwargs)
         cpu_ticks, peak_rss_bytes, peak_processes = _process_group_usage(process.pid)
@@ -428,12 +485,19 @@ def observed_progress_run(
             )
             peak_rss_bytes = max(peak_rss_bytes, current_rss_bytes)
             peak_processes = max(peak_processes, current_processes)
-            activity = (
+            output_activity = (
                 current_bytes != progress_bytes
                 or current_items != progress_items
                 or current_mtime_ns > progress_mtime_ns
-                or (cpu_is_progress and current_cpu_ticks > cpu_ticks)
             )
+            if output_activity:
+                last_output_progress = now
+            cpu_activity = (
+                cpu_is_progress
+                and current_cpu_ticks > cpu_ticks
+                and (not ignore_cpu_after_idle_output or (now - last_output_progress) < idle_timeout)
+            )
+            activity = output_activity or cpu_activity
             if activity:
                 progress_bytes = current_bytes
                 progress_items = current_items

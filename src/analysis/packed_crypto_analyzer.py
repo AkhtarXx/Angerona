@@ -337,6 +337,57 @@ class DecoderCandidate:
         }
 
 
+def _parse_addr(raw: Any) -> int:
+    """Safely parse integer, '0x...'-prefixed, or bare Ghidra hex addresses."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return 0
+        if s.lower().startswith("0x"):
+            try:
+                return int(s, 16)
+            except ValueError:
+                return 0
+        if re.fullmatch(r"[0-9a-fA-F]+", s):
+            try:
+                return int(s, 16)
+            except ValueError:
+                return 0
+        try:
+            return int(s, 0)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _normalize_disasm_blob(raw: Any) -> str:
+    """Convert REDump instruction lists (or stringified lists) into multiline text."""
+    if not raw:
+        return ""
+    if isinstance(raw, list):
+        lines: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                txt = str(item.get("text") or "").strip()
+                if not txt:
+                    mnem = str(item.get("mnemonic") or "").strip()
+                    ops = str(item.get("operands") or "").strip()
+                    txt = f"{mnem} {ops}".strip()
+                if txt:
+                    lines.append(txt)
+            elif item is not None:
+                lines.append(str(item))
+        return "\n".join(lines)
+    text = str(raw)
+    if text.lstrip().startswith("[{"):
+        hits = re.findall(r"'text'\s*:\s*'([^']*)'|\"text\"\s*:\s*\"([^\"]*)\"", text)
+        if hits:
+            return "\n".join((a or b) for a, b in hits if (a or b))
+    return text
+
+
 def rank_string_decoders_floss(functions: list[dict[str, Any]]) -> list[DecoderCandidate]:
     """Per-binary statistical z-score ranking of string-decryption stubs (`FLOSS` + `Edie` '25)."""
     if not functions:
@@ -345,8 +396,9 @@ def rank_string_decoders_floss(functions: list[dict[str, Any]]) -> list[DecoderC
     raw_rows: list[tuple[str, int, float, list[str]]] = []
     for f in functions:
         name = str(f.get("name") or "")
-        addr = int(f.get("address") or f.get("entry") or 0) if isinstance(f.get("address") or f.get("entry"), int) else 0
-        body = str(f.get("decompiled") or f.get("disassembly") or "")
+        raw_addr = f.get("address") if f.get("address") is not None else f.get("entry")
+        addr = _parse_addr(raw_addr)
+        body = str(f.get("decompiled") or f.get("decompilation") or "") or _normalize_disasm_blob(f.get("disassembly"))
         if not body:
             continue
         signals: list[str] = []
@@ -621,13 +673,14 @@ class AntiAnalysisFinding:
 
 def scan_anti_analysis_patterns(
     *,
-    disasm: str = "",
+    disasm: str | list[dict[str, Any]] = "",
     decompiled: str = "",
     function_name: str = "target",
 ) -> list[AntiAnalysisFinding]:
     """IR/instruction-level anti-debug, timing & self-checksum detector (`ETRI`/`HALY`/`BluePill`)."""
     findings: list[AntiAnalysisFinding] = []
-    combined = (disasm or "") + "\n" + (decompiled or "")
+    disasm_text = _normalize_disasm_blob(disasm)
+    combined = disasm_text + "\n" + (decompiled or "")
 
     # 1. Timing delta probes (`rdtsc`/`rdtscp`/`cntvct_el0` — HyperEvade '26)
     rdtsc_hits = re.findall(r"\b(?:rdtsc|rdtscp|__rdtsc|cntvct_el0)\b", combined, re.I)
@@ -637,7 +690,7 @@ def scan_anti_analysis_patterns(
     # 2. Linux raw ptrace / TracerPid / prctl anti-debug
     if re.search(r"\bptrace\s*\(|PTRACE_TRACEME|TracerPid|/proc/self/status", combined):
         findings.append(AntiAnalysisFinding("anti_debug", "ptrace/TracerPid", function_name, "Linux debugger detection via ptrace(PTRACE_TRACEME) or /proc/self/status TracerPid"))
-    if re.search(r"\bmov\s+(?:eax|rax),\s*(?:0x65|101)\b[\s\S]{0,60}\bsyscall\b", disasm or "", re.I):
+    if re.search(r"\bmov\s+(?:eax|rax),\s*(?:0x65|101)\b[\s\S]{0,60}\bsyscall\b", disasm_text, re.I):
         findings.append(AntiAnalysisFinding("anti_debug", "raw_syscall_101_ptrace", function_name, "Raw Linux x86-64 ptrace syscall (rax=101) bypassing libc hooks"))
 
     # 3. Windows PEB BeingDebugged / NtGlobalFlag / IsDebuggerPresent

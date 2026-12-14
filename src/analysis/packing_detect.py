@@ -54,13 +54,56 @@ class PackingReport:
     signals: list[PackingSignal] = field(default_factory=list)
     sections: list[str] = field(default_factory=list)
 
+    @property
+    def is_packed(self) -> bool:
+        if self.family in {"go-runtime", "dotnet-aot", "dotnet-managed"}:
+            return False
+        return self.strength >= 0.5
+
     def as_dict(self) -> dict:
         return {
             "strength": round(self.strength, 3),
             "family": self.family,
+            "is_packed": self.is_packed,
             "signals": [s.as_dict() for s in self.signals],
             "sections": self.sections,
         }
+
+
+_DOTNET_BUNDLE_SIG = bytes.fromhex(
+    "8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae"
+)
+
+
+def _has_pe_clr_header(data: bytes) -> bool:
+    """Return True if PE DataDirectory[14] (COM/CLR runtime header) is populated."""
+    pe_off, _ = _find_pe_header(data)
+    if pe_off is None:
+        return False
+    coff = pe_off + 4
+    if coff + 20 > len(data):
+        return False
+    opt_size = int.from_bytes(data[coff + 16:coff + 18], "little")
+    opt_off = coff + 20
+    if opt_size < 216 or opt_off + opt_size > len(data):
+        return False
+    magic = int.from_bytes(data[opt_off:opt_off + 2], "little")
+    if magic == 0x10B:
+        num_dirs_off = opt_off + 92
+        clr_dir_off = opt_off + 96 + 14 * 8
+    elif magic == 0x20B:
+        num_dirs_off = opt_off + 108
+        clr_dir_off = opt_off + 112 + 14 * 8
+    else:
+        return False
+    if clr_dir_off + 8 > opt_off + opt_size or clr_dir_off + 8 > len(data):
+        return False
+    num_dirs = int.from_bytes(data[num_dirs_off:num_dirs_off + 4], "little")
+    if num_dirs <= 14:
+        return False
+    clr_rva = int.from_bytes(data[clr_dir_off:clr_dir_off + 4], "little")
+    clr_size = int.from_bytes(data[clr_dir_off + 4:clr_dir_off + 8], "little")
+    return clr_rva != 0 and clr_size >= 0x48
 
 
 def _entropy(data: bytes) -> float:
@@ -231,6 +274,7 @@ def detect_packing(data: bytes) -> PackingReport:
     if not sections and data[:4] == b"\x7fELF":
         sections = _elf_sections(data)
         elf_sections = True
+    has_high_entropy_exec = False
     if sections:
         names = {s["name"] for s in sections}
         # 1a. known packer section names
@@ -253,8 +297,10 @@ def detect_packing(data: bytes) -> PackingReport:
             default=0.0,
         )
         for s in sections:
+            executable_section = bool(int(s.get("flags") or 0) & 0x4)
+            if executable_section and s["raw_size"] > 512 and s["entropy"] >= 7.0:
+                has_high_entropy_exec = True
             if s["entropy"] >= 6.8 and s["raw_size"] > 512:
-                executable_section = bool(int(s.get("flags") or 0) & 0x4)
                 if executable_section or (
                     text_entropy >= 6.5
                     and s["name"].lower() in {".text", "text", ".code", "code", "__text"}
@@ -269,9 +315,17 @@ def detect_packing(data: bytes) -> PackingReport:
                 signals.append(PackingSignal(
                     name="high-entropy-section", value=s["entropy"] / 8.0,
                     weight=weight, note=f"{s['name']} entropy={s['entropy']:.2f}"))
-        # 1c. virtual-vs-raw size ratio (sparse/raw→virtual expansion suggests packing)
+        # 1c. virtual-vs-raw size ratio (sparse/raw→virtual expansion suggests
+        # packing only on executable sections; non-executable .data/.bss/.rsrc
+        # routinely expand virtually for zero-initialized BSS globals).
         for s in sections:
-            if s["raw_size"] > 0 and s["vsize"] > s["raw_size"] * 4 and s["vsize"] > 4096:
+            executable_section = bool(int(s.get("flags") or 0) & 0x4)
+            if (
+                executable_section
+                and s["raw_size"] > 0
+                and s["vsize"] > s["raw_size"] * 4
+                and s["vsize"] > 4096
+            ):
                 signals.append(PackingSignal(
                     name="raw-vs-virtual-expansion",
                     value=min(1.0, s["vsize"] / max(s["raw_size"] * 4, 1)),
@@ -347,6 +401,20 @@ def detect_packing(data: bytes) -> PackingReport:
                     name="tls-callbacks", value=0.4, weight=0.20,
                     note="TLS callback table present (protector classes use it)"))
 
+    # Authentic UPX header/trailer magic check (e.g., UPX-packed ELF with stripped shdrs).
+    # Bounded strictly to the first/last 4 KiB to avoid random hits in large binaries.
+    if (
+        (data[:4] == b"\x7fELF" or pe_off is not None)
+        and not any(s.name == "known-packer-section" for s in signals)
+        and (b"UPX!" in data[:4096] or b"UPX!" in data[-4096:])
+    ):
+        signals.append(PackingSignal(
+            name="known-packer-header",
+            value=0.95,
+            weight=0.55,
+            note="upx header marker 'UPX!'",
+        ))
+
     # Aggregate
     if signals:
         weight_sum = sum(abs(s.weight) for s in signals)
@@ -356,27 +424,53 @@ def detect_packing(data: bytes) -> PackingReport:
         strength = min(1.0, max(0.0, raw))
     else:
         strength = 0.0
-    # family: if any signal identified a specific packer, name it; else "generic"
+    # family: if any signal identified a specific packer, name it; else ""
     family = ""
     for s in signals:
-        if s.name in {"known-packer-section", "nonstandard-executable-section"}:
+        if s.name in {"known-packer-section", "known-packer-header", "nonstandard-executable-section"}:
             m = re.search(r"(upx|vmprotect|themida|winlicense|aspack|mpress|enigma|obsidium|tazer|petite|asprotect|encrypted)", s.note)
             if m:
                 family = m.group(1).lower()
                 break
 
-    # Runtime-image overrides: high entropy is normal for Go/.NET AOT, while a
-    # PyInstaller executable is a self-extracting Python runtime, not native C.
-    # These clamps are suppressed when strong packing evidence coexists.
-    lower = data.lower()
     strong_packing_evidence = any(
-        s.name in {"known-packer-section", "nonstandard-executable-section"}
+        s.name in {"known-packer-section", "known-packer-header", "nonstandard-executable-section"}
         for s in signals
     )
+
+    # Non-executable-section-only heuristics (.rsrc/.rdata entropy, overlay,
+    # TLS callbacks, non-exec expansion) must never inflate strength > 0.45
+    # unless an executable code section has entropy >= 7.0 or a known packer
+    # signature/section marker fired.
+    if not strong_packing_evidence and not has_high_entropy_exec and not family:
+        strength = min(strength, 0.45)
+
+    # Runtime-image overrides: high entropy is normal for Go/.NET AOT/classic
+    # .NET CLR assemblies (which store IL + embedded resources inside .text),
+    # while a PyInstaller executable is a self-extracting Python runtime.
+    # Bound lowercasing on very large files (>8 MiB) to head + tail slices.
+    if len(data) <= 8 * 1024 * 1024:
+        lower = data.lower()
+    else:
+        lower = data[: 2 * 1024 * 1024].lower() + b"\x00" + data[-2 * 1024 * 1024 :].lower()
+
+    has_pyi_cookie = b"MEI\x0c\x0b\x0a\x0b\x0e" in data[-262144:]
     pyinstaller_markers = sum(
         1 for marker in (b"pyinstaller", b"pyz-00", b"meipass") if marker in lower
     )
-    if pyinstaller_markers >= 2 or (
+    is_dotnet_bundle = _DOTNET_BUNDLE_SIG in data
+    is_classic_dotnet = (
+        _has_pe_clr_header(data)
+        or (
+            b"BSJB" in data
+            and (
+                b"mscoree.dll" in lower
+                or b"_corexemain" in lower
+                or b"_cordllmain" in lower
+            )
+        )
+    )
+    if has_pyi_cookie or pyinstaller_markers >= 2 or (
         pyinstaller_markers >= 1
         and any(s.name == "overlay-anomaly" for s in signals)
     ):
@@ -387,7 +481,7 @@ def detect_packing(data: bytes) -> PackingReport:
             note="PyInstaller/Python self-extracting runtime"))
     elif (
         not strong_packing_evidence
-        and re.search(rb"go1\.\d+", data)
+        and re.search(rb"go1\.\d+", data[: 4 * 1024 * 1024] if len(data) > 8 * 1024 * 1024 else data)
         and (b"runtime.main" in lower or b"runtime.goexit" in lower or b"gopclntab" in lower)
     ):
         family = "go-runtime"
@@ -396,13 +490,21 @@ def detect_packing(data: bytes) -> PackingReport:
             name="runtime-image-go", value=0.0, weight=-0.30,
             note="Go runtime image; section entropy is not a packer signal"))
     elif not strong_packing_evidence and (
-        b"system.private.corelib" in lower and b"system.runtime" in lower
+        is_dotnet_bundle
+        or (b"System.Private.CoreLib" in data and b"System.Runtime" in data)
+        or (b"system.private.corelib" in lower and b"system.runtime" in lower)
     ):
         family = "dotnet-aot"
         strength = min(strength, 0.15)
         signals.append(PackingSignal(
             name="runtime-image-dotnet-aot", value=0.0, weight=-0.30,
-            note=".NET NativeAOT runtime image; section entropy is not a packer signal"))
+            note=".NET NativeAOT / single-file runtime image; section entropy is not a packer signal"))
+    elif not strong_packing_evidence and is_classic_dotnet:
+        family = "dotnet-managed"
+        strength = min(strength, 0.15)
+        signals.append(PackingSignal(
+            name="runtime-image-dotnet-managed", value=0.0, weight=-0.30,
+            note="Classic .NET CLR assembly; managed IL/resources in .text are not packing"))
 
     return PackingReport(strength=strength, family=family,
                           signals=signals, sections=[s["name"] for s in sections])

@@ -168,9 +168,57 @@ def compute_blazytko_cff_score(
     return min(1.0, best_score), (best_disp if best_score >= 0.55 else None)
 
 
+def _normalize_disasm_text(disasm: str | list[dict[str, Any]] | None) -> str:
+    """Normalize plain text, REDump instruction lists, or stringified lists to lines."""
+    if not disasm:
+        return ""
+    if isinstance(disasm, list):
+        lines: list[str] = []
+        for item in disasm:
+            if isinstance(item, dict):
+                txt = str(item.get("text") or "").strip()
+                if not txt:
+                    mnem = str(item.get("mnemonic") or "").strip()
+                    ops = str(item.get("operands") or "").strip()
+                    txt = f"{mnem} {ops}".strip()
+                if txt:
+                    lines.append(txt)
+            elif item is not None:
+                lines.append(str(item))
+        return "\n".join(lines)
+    text = str(disasm)
+    if text.lstrip().startswith("[{"):
+        hits = re.findall(r"'text'\s*:\s*'([^']*)'|\"text\"\s*:\s*\"([^\"]*)\"", text)
+        if hits:
+            return "\n".join((a or b) for a, b in hits if (a or b))
+        mnem_ops = re.findall(
+            r"'mnemonic'\s*:\s*'([^']*)'[^}]*?'operands'\s*:\s*'([^']*)'",
+            text,
+        )
+        if mnem_ops:
+            return "\n".join(f"{m} {o}".strip() for m, o in mnem_ops if m)
+    return text
+
+
+_GHIDRA_VM_JUMPTABLE_RE = re.compile(
+    r"UNRECOVERED_JUMPTABLE"
+    r"|Could not recover jumptable"
+    r"|Treating indirect jump as call"
+    r"|\(\*\(code\s*\*\)\s*\([^)]*(?:PTR_LAB_|PTR_DAT_|DAT_|LAB_|\[|\+)[^)]*\)\)\s*\(",
+    re.IGNORECASE,
+)
+
+_VM_FETCH_PATTERN_RE = re.compile(
+    r"\*\s*\(\s*(?:byte|uchar|unsigned\s+char|uint8_t|ushort|uint16_t)\s*\*"
+    r"|\b(?:opcode|op_code|insn|bytecode|vm_pc|vpc|regfile|regs\[|stack\[)\b"
+    r"|switchD_[0-9a-fA-F]+",
+    re.IGNORECASE,
+)
+
+
 def almond_obfuscation_triage(
     *,
-    disasm: str = "",
+    disasm: str | list[dict[str, Any]] = "",
     decompiled: str = "",
     cfg_nodes: list[str] | None = None,
     cfg_edges: list[tuple[str, str]] | None = None,
@@ -178,9 +226,10 @@ def almond_obfuscation_triage(
 ) -> ObfuscationTriageReport:
     """Zero-shot obfuscation triage (`ALMOND` ISSTA'25 + `Blazytko` + `VMPredator`)."""
     # 1. ALMOND-style instruction transition Error-Perplexity against clean compiler prior
+    disasm_text = _normalize_disasm_text(disasm)
     classes: list[str] = []
     ind_jumps = 0
-    for raw_ln in (disasm or "").splitlines():
+    for raw_ln in disasm_text.splitlines():
         ln = re.sub(r";[^\n]*|//[^\n]*", "", raw_ln).strip().lower()
         ln = re.sub(r"^(?:0x)?[0-9a-f]{4,16}\s*:\s*", "", ln)
         ln = re.sub(r"^(?:[0-9a-f]{2}\s+){2,10}", "", ln).strip()
@@ -190,7 +239,11 @@ def almond_obfuscation_triage(
         mnem = parts[0]
         if mnem in {"jmp", "call", "br", "blr"} and len(parts) > 1:
             op = parts[1]
-            if re.match(r"^(?:r[a-z0-9]+|e[a-z]{2}|x\d+|\[|qword|dword)", op):
+            rest = " ".join(parts[1:])
+            if (
+                re.match(r"^(?:r[a-z0-9]+|e[a-z]{2}|[xw]\d+|\[|\*|qword|dword|word|byte|ptr)", op)
+                or "[" in rest
+            ):
                 ind_jumps += 1
                 classes.append("IND")
                 continue
@@ -208,28 +261,53 @@ def almond_obfuscation_triage(
     # 2. Blazytko dominator-centrality CFF score
     cff_score, disp = compute_blazytko_cff_score(cfg_nodes or [], cfg_edges or [], entry=entry_node)
 
-    # Also detect CFF directly in decompiled C (`while (...) { switch (state) { case ... } }`)
+    # Also detect CFF / switch-loop dispatchers in decompiled C
+    # (`while/for/do { ... switch (op) { case ... } }`, including bytecode-fetch prologues)
     src = decompiled or ""
-    if not cfg_nodes and re.search(r"\b(?:while|for)\s*\([^)]*\)\s*\{[\s\S]{0,200}\bswitch\s*\(\s*([A-Za-z_]\w*)\s*\)", src):
-        case_cnt = len(re.findall(r"\bcase\s+(?:0x[0-9a-fA-F]+|\d+)\s*:", src))
-        if case_cnt >= 3:
-            cff_score = max(cff_score, min(0.95, 0.55 + 0.06 * case_cnt))
-            disp = "switch_dispatcher"
+    loop_switch_match = re.search(
+        r"\b(?:while\s*\([^)]*\)|for\s*\([^)]*\)|do)\s*\{[\s\S]{0,1500}?\bswitch\s*\(",
+        src,
+    )
+    case_cnt = len(re.findall(r"\bcase\s+(?:0x[0-9a-fA-F]+|\d+|'[^']+')\s*:", src))
+    if not cfg_nodes and loop_switch_match and case_cnt >= 3:
+        cff_score = max(cff_score, min(0.95, 0.55 + 0.06 * case_cnt))
+        disp = "switch_dispatcher"
+
+    # Count Ghidra decompiled indirect jump-table dispatches as indirect jumps too
+    jumptable_hits = len(_GHIDRA_VM_JUMPTABLE_RE.findall(src))
+    if jumptable_hits > 0:
+        ind_jumps = max(ind_jumps, jumptable_hits)
 
     # 3. MBA operator density (bitwise ops per line in decompiled C or disasm)
-    code_lines = [l for l in (src or disasm).splitlines() if l.strip()]
-    bit_ops = len(re.findall(r"(?:\^|&(?!&)|\|(?!\|)|~|\bxor\b|\band\b|\bor\b|\bnot\b)", src or disasm))
+    metric_src = src or disasm_text
+    code_lines = [l for l in metric_src.splitlines() if l.strip()]
+    bit_ops = len(re.findall(r"(?:\^|&(?!&)|\|(?!\|)|~|\bxor\b|\band\b|\bor\b|\bnot\b)", metric_src))
+    arith_ops = len(re.findall(r"(?:\+|-|\*|\badd\b|\bsub\b|\bimul\b|\bmul\b)", metric_src))
     mba_density = bit_ops / max(1, len(code_lines))
 
-    # 4. VMPredator VM dispatcher heuristic (indirect branch + switch/handler table + high perplexity)
-    vm_suspected = (ind_jumps >= 2 and (cff_score >= 0.55 or perplexity >= 14.0)) or bool(
-        re.search(r"\b(?:vpc|vm_pc|bytecode|handlers?\[)\b", src, re.IGNORECASE)
+    # 4. VMPredator VM dispatcher heuristic:
+    #    - indirect branches + high CFF/perplexity
+    #    - explicit VM identifiers (`vpc`, `vm_pc`, `bytecode`, `handlers[`)
+    #    - Ghidra indirect jump-table dispatch (`UNRECOVERED_JUMPTABLE`, `(*(code *)(&PTR_LAB_...))`)
+    #    - switch-loop VM interpreter (large opcode switch >= 8 cases, or >= 4 cases with bytecode fetch)
+    switch_loop_vm = bool(
+        loop_switch_match
+        and (
+            case_cnt >= 8
+            or (case_cnt >= 4 and _VM_FETCH_PATTERN_RE.search(src))
+        )
+    )
+    vm_suspected = (
+        (ind_jumps >= 2 and (cff_score >= 0.55 or perplexity >= 14.0))
+        or bool(re.search(r"\b(?:vpc|vm_pc|bytecode|handlers?\[)\b", src, re.IGNORECASE))
+        or jumptable_hits > 0
+        or switch_loop_vm
     )
 
     suspected: list[str] = []
     if cff_score >= 0.55:
         suspected.append("control_flow_flattening")
-    if mba_density >= 1.2:
+    if mba_density >= 0.55 and bit_ops >= 4 and (arith_ops >= 2 or mba_density >= 1.0):
         suspected.append("mba_obfuscation")
     if vm_suspected:
         suspected.append("virtualization_obfuscation")
@@ -325,6 +403,20 @@ def unflatten_cff_c(code: str) -> CFFUnflattenResult:
         return CFFUnflattenResult(unflattened=False)
 
     state_var = m_sw.group(1)
+    # Find matching closing brace of the outer dispatcher loop `while/for (...) { ... }`
+    loop_open = src.find("{", m_sw.start(), m_sw.end())
+    loop_close = -1
+    if loop_open >= 0:
+        l_depth = 0
+        for i in range(loop_open, len(src)):
+            if src[i] == "{":
+                l_depth += 1
+            elif src[i] == "}":
+                l_depth -= 1
+                if l_depth == 0:
+                    loop_close = i
+                    break
+
     # Find matching closing brace of switch(...) { ... }
     sw_open = m_sw.end() - 1
     depth = 0
@@ -339,6 +431,8 @@ def unflatten_cff_c(code: str) -> CFFUnflattenResult:
                 break
     if sw_close < 0:
         return CFFUnflattenResult(unflattened=False)
+    if loop_close < sw_close:
+        loop_close = sw_close
 
     # Locate initial entry state assignment before the dispatcher loop
     prefix = src[: m_sw.start()]
@@ -433,8 +527,10 @@ def unflatten_cff_c(code: str) -> CFFUnflattenResult:
 
     emitted: set[int] = set()
     body_out: list[str] = []
+    need_exit_label = False
 
     def _emit_chain(sid: int, indent: str = "    ") -> None:
+        nonlocal need_exit_label
         cur: int | None = sid
         while cur is not None and cur in blocks:
             if cur in emitted:
@@ -453,12 +549,18 @@ def unflatten_cff_c(code: str) -> CFFUnflattenResult:
                 if c_txt.startswith("(") and c_txt.endswith(")"):
                     c_txt = c_txt[1:-1].strip()
                 body_out.append(f"{indent}if ({c_txt}) {{")
-                if b.next_true not in emitted and in_deg[b.next_true] == 1:
+                if b.next_true not in blocks:
+                    need_exit_label = True
+                    body_out.append(f"{indent}    goto L_cff_exit;")
+                elif b.next_true not in emitted and in_deg[b.next_true] == 1:
                     _emit_chain(b.next_true, indent + "    ")
                 else:
                     body_out.append(f"{indent}    goto L_state_{b.next_true};")
                 body_out.append(f"{indent}}} else {{")
-                if b.next_false not in emitted and in_deg[b.next_false] == 1:
+                if b.next_false not in blocks:
+                    need_exit_label = True
+                    body_out.append(f"{indent}    goto L_cff_exit;")
+                elif b.next_false not in emitted and in_deg[b.next_false] == 1:
                     _emit_chain(b.next_false, indent + "    ")
                 else:
                     body_out.append(f"{indent}    goto L_state_{b.next_false};")
@@ -472,7 +574,17 @@ def unflatten_cff_c(code: str) -> CFFUnflattenResult:
         if sid not in emitted and in_deg[sid] > 0:
             _emit_chain(sid)
 
-    clean_c = "\n".join(header_lines).rstrip() + "\n" + "\n".join(body_out) + "\n}\n"
+    # Preserve all statements following the dispatcher loop (e.g. post-loop cleanup/return!)
+    suffix = src[loop_close + 1 :]
+    if need_exit_label:
+        body_out.append("L_cff_exit:")
+    suffix_clean = suffix.lstrip("\r\n")
+    if suffix_clean.strip():
+        clean_c = "\n".join(header_lines).rstrip() + "\n" + "\n".join(body_out) + "\n" + suffix_clean
+        if not clean_c.endswith("\n"):
+            clean_c += "\n"
+    else:
+        clean_c = "\n".join(header_lines).rstrip() + "\n" + "\n".join(body_out) + "\n}\n"
     return CFFUnflattenResult(
         unflattened=True,
         state_var=state_var,
