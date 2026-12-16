@@ -324,9 +324,12 @@ Structure:
      - If a reconstruction claims exact original source or lacks evidence tie-back, flag it.
      - Do not require reconstruction for low-value functions when the vulnerability status is already proven or rejected from binary evidence.
   ## Evidence discipline
-     - Every claim cites evidence_ids; "validated" claims have two independent evidences.
-     - Observed / Inferred / Unknown are kept apart; open unknowns (`list_unknowns`) are reported,
-       not papered over with guesses. Any violation is NEEDS_WORK.
+     - Material claims cite evidence; "validated" claims have two independent evidences.
+     - Observed / Inferred / Unknown are kept apart; open unknowns are reported, not guessed.
+     - NEEDS_WORK only for material problems: a wrong or unsupported core claim, an objective
+       question left unanswered, or a missed finding that changes the answer. Bookkeeping
+       (artifact hashes, reference formatting, extra context) goes under "Minor notes" and
+       does not by itself block SATISFIED.
   ## Gaps to address   (only if NEEDS_WORK — specific, actionable items for the analyst)
 
 Decide if the report is complete, accurate, and free of material gaps. Then end your

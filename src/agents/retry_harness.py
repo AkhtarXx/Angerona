@@ -286,7 +286,7 @@ def classify_transient_failure(
         )
     if returncode == 124:
         return TransientFailure(category="timeout", source="returncode")
-    if returncode == os.EX_TEMPFAIL:
+    if returncode == getattr(os, "EX_TEMPFAIL", 75):
         return TransientFailure(category="temporary_exit", source="returncode")
     return None
 

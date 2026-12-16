@@ -1237,7 +1237,7 @@ class Orchestrator:
                 message = f"[agent-error rc=75] audit budget denied: {exc.reason}"
                 return AgentResult(
                     ok=False, final_text=message, events=[event],
-                    returncode=os.EX_TEMPFAIL, raw_stderr=message,
+                    returncode=getattr(os, "EX_TEMPFAIL", 75), raw_stderr=message,
                 )
             reserved_event = {
                 "type": "angerona_audit_budget",
@@ -1278,7 +1278,7 @@ class Orchestrator:
                     )
                     return AgentResult(
                         ok=False, final_text=message, events=[event],
-                        returncode=os.EX_TEMPFAIL, raw_stderr=message,
+                        returncode=getattr(os, "EX_TEMPFAIL", 75), raw_stderr=message,
                     )
                 requested_wall_timeout = (
                     audit_wall_remaining

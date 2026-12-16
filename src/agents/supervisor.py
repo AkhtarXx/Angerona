@@ -636,6 +636,10 @@ class SupervisorLoop:
         self.available_agents = frozenset(
             available_agents if available_agents is not None else configured_agents
         )
+        pinned = os.environ.get("ANGERONA_PINNED_AGENT", "").strip()
+        if pinned:
+            # An AI profile names the user's chosen mind: never fail over to another vendor.
+            self.available_agents = frozenset({pinned})
         self.defer_workspace_finish = bool(defer_workspace_finish)
         self._state_lock = threading.RLock()
         self._durable_outcomes: dict[str, WorkerOutcome] = {}
