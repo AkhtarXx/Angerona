@@ -194,3 +194,30 @@ def test_lane_files_are_listable_and_readable_only_inside_the_lane(mcp, tmp_path
     outside.write_text("nope")
     err, out = _call(mcp, "read_text", path=str(outside))
     assert err and "lane folder" in out
+
+
+def test_import_gate_on_real_binary_and_resolver_warning():
+    from src.analysis import va_read
+
+    gate = va_read.import_gate(Path(REAL_BINARY).read_bytes())
+    assert gate["status"] == "parsed" and gate["imported_functions"] > 0 and gate["libraries"]
+    assert va_read.import_gate(Path(REAL_BINARY).read_bytes(), packed=True)["quality"] == "unreadable"
+    orig = va_read._pe_imports
+    try:
+        va_read._pe_imports = lambda data: [("KERNEL32.dll", "LoadLibraryA"), ("KERNEL32.dll", "GetProcAddress")]
+        warn = va_read.import_gate(b"MZ" + b"\0" * 64)
+        assert warn["runtime_resolvers"] == ["GetProcAddress", "LoadLibraryA"] and "resolved at run time" in warn["warning"]
+    finally:
+        va_read._pe_imports = orig
+
+
+def test_case_notes_round_trip_and_reject_empty(mcp):
+    err, out = _call(mcp, "save_case_note", summary="Go 1.22 checker; XChaCha20 key from hex input",
+                     tags=["go", "xchacha20", "crackme"], worked="go_summary then read_bytes on Go string headers")
+    assert not err and '"saved"' in out
+    err, out = _call(mcp, "search_case_notes", query="go xchacha20")
+    assert not err and "XChaCha20 key" in out
+    err, out = _call(mcp, "search_case_notes", query="flutter")
+    assert '"matches": []' in out
+    err, out = _call(mcp, "save_case_note", summary="x", tags=[])
+    assert err

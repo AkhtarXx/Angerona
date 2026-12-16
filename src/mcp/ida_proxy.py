@@ -193,7 +193,7 @@ LOCAL_TOOLS = [_BINARY_PROP, _DETONATE, _BINDIFF_MATCH, _VERIFY_UNDERSTANDING,
 _SHARED_TOOL_NAMES = ("triage_target", "detect_compiler", "unpack_target", "go_summary",
                       "dotnet_unpack", "pyinstaller_extract", "pyc_decompile", "flutter_inspect",
                       "record_unknown", "resolve_unknown", "list_unknowns", "read_bytes", "android_audit",
-                      "list_lane_files", "read_text")
+                      "list_lane_files", "read_text", "save_case_note", "search_case_notes")
 _shared_server = None
 
 

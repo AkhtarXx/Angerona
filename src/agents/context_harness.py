@@ -585,14 +585,19 @@ def _persist_context_profile(
     lock_path = profile_path.with_name(f"{profile_path.name}.lock")
     descriptor = -1
     try:
-        import fcntl
-
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         descriptor = os.open(lock_path, flags, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
 
         current_window = None
         try:
@@ -631,9 +636,15 @@ def _persist_context_profile(
     finally:
         if descriptor >= 0:
             try:
-                import fcntl
+                if os.name == "nt":
+                    import msvcrt
 
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             except (ImportError, OSError):
                 pass
             os.close(descriptor)

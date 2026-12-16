@@ -66,6 +66,7 @@ _READ_ONLY_TOOLS = {
     # Investigation memory (writes only to the lane journal, never to the target).
     "record_unknown", "list_unknowns", "resolve_unknown",
     "read_bytes", "android_audit", "list_lane_files", "read_text",
+    "save_case_note", "search_case_notes",
 }
 _WRITE_TOOLS = {"detonate_sample"}  # runs a sample (dynamic); gated behind allow-write
 
@@ -412,6 +413,22 @@ class GhidraMCPServer:
              "max_lines": {"type": "integer"}}, "required": ["path"]},
             self.t_read_text)
         self._add(
+            "save_case_note",
+            "At the end of an investigation, save a short reusable lesson for future targets: what "
+            "the target was, which techniques/protections were found, which tools and steps worked, "
+            "and pitfalls. Never include secrets, flags, keys or personal data.",
+            {"type": "object", "properties": {"summary": {"type": "string"},
+             "tags": {"type": "array", "items": {"type": "string"}},
+             "worked": {"type": "string"}, "pitfalls": {"type": "string"}}, "required": ["summary", "tags"]},
+            self.t_save_case_note)
+        self._add(
+            "search_case_notes",
+            "Before a deep dive, search lessons from earlier investigations by tags or words "
+            "(e.g. go xchacha, flutter, vm dispatcher, upx). Treat results as hints, not evidence.",
+            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+             "required": ["query"]},
+            self.t_search_case_notes)
+        self._add(
             "obfuscation_triage",
             "Rank analyzed functions by obfuscation: control-flow flattening, MBA, VM dispatchers "
             "(including single-step VMs whose dispatch loop is in a caller), opaque predicates. "
@@ -585,6 +602,51 @@ class GhidraMCPServer:
         chunk = lines[start - 1:start - 1 + count]
         body = "\n".join(f"{start + i:6d}  {line}" for i, line in enumerate(chunk))
         return json.dumps({"path": str(path), "total_lines": len(lines), "start_line": start}) + "\n" + body
+
+    @staticmethod
+    def _case_notes_path() -> Path:
+        from ..config import state_home
+
+        path = state_home() / "case_memory" / "notes.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def t_save_case_note(self, args: dict) -> str:
+        summary = str(args.get("summary") or "").strip()[:1500]
+        tags = sorted({str(t).strip().lower()[:40] for t in (args.get("tags") or []) if str(t).strip()})[:20]
+        if not summary or not tags:
+            raise EngineError("summary and at least one tag are required")
+        pinned = os.environ.get("ANGERONA_TARGET_BINARY") or self.default_binary or ""
+        sha = ""
+        if pinned and Path(pinned).is_file():
+            sha = hashlib.sha256(Path(pinned).read_bytes()).hexdigest()
+        note = {"id": f"C-{int(time.time())}", "target_sha256": sha, "tags": tags, "summary": summary,
+                "worked": str(args.get("worked") or "")[:1000], "pitfalls": str(args.get("pitfalls") or "")[:1000],
+                "at": time.strftime("%Y-%m-%d")}
+        with self._case_notes_path().open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(note) + "\n")
+        return json.dumps({"saved": note["id"], "tags": tags})
+
+    def t_search_case_notes(self, args: dict) -> str:
+        words = [w for w in re.split(r"[\s,]+", str(args.get("query") or "").lower()) if w]
+        limit = _safe_int(args.get("limit"), 5, 1, 50)
+        scored = []
+        try:
+            lines = self._case_notes_path().read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                note = json.loads(line)
+            except ValueError:
+                continue
+            hay = " ".join([*note.get("tags", []), note.get("summary", ""), note.get("worked", "")]).lower()
+            score = sum(3 if w in note.get("tags", []) else 1 for w in words if w in hay)
+            if score:
+                scored.append((score, note))
+        scored.sort(key=lambda x: -x[0])
+        return json.dumps({"query": words, "matches": [n for _, n in scored[:limit]],
+                           "note": "past lessons are hints; verify on this target before relying on them"}, indent=1)
 
     def t_obfuscation_triage(self, args: dict) -> str:
         from ..analysis.hardened_deobf import almond_obfuscation_triage, interprocedural_vm_dispatchers

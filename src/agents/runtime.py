@@ -40,7 +40,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import Callable, TypeVar, cast
+from typing import Any, Callable, TypeVar, cast
 
 
 def _lock_fd(descriptor: int) -> None:
@@ -1170,6 +1170,8 @@ def _remove_quarantined_instruction_entry(path: Path, budget: list[int]) -> None
 
 
 def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return  # Windows cannot open directories for fsync; NTFS journals the renames
     descriptor = os.open(
         path,
         os.O_RDONLY
@@ -2952,6 +2954,100 @@ def _rmtree_unlocking(directory: Path) -> None:
     shutil.rmtree(directory, ignore_errors=True)
 
 
+def _windows_native_argv(argv: list[str]) -> list[str]:
+    """Run an npm-installed agent CLI through its real executable on Windows.
+
+    ``claude`` / ``codex`` on PATH are ``.cmd`` shims: Popen cannot start them by bare name,
+    and running them would route every argument (including long prompts) through cmd.exe
+    parsing. Both packages ship a native .exe next to the shim; use it.
+    """
+    if os.name != "nt" or not argv:
+        return argv
+    exe = argv[0]
+    found = shutil.which(exe) or exe
+    if found.lower().endswith(".exe"):
+        return [found, *argv[1:]]
+    shim = Path(found)
+    root = shim.parent / "node_modules"
+    candidates = [
+        *root.glob("@anthropic-ai/claude-code/bin/claude.exe"),
+        *root.glob("@openai/codex/node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe"),
+        *root.glob("@openai/codex-win32-*/vendor/*/bin/codex.exe"),
+    ]
+    stem = shim.stem.lower()
+    for cand in candidates:
+        if cand.stem.lower() == stem and cand.is_file():
+            return [str(cand), *argv[1:]]
+    return [found, *argv[1:]]
+
+
+def _windows_kill_on_close_job(proc: subprocess.Popen):
+    """Put ``proc`` in a Job Object that kills every process in it when the handle closes.
+
+    The handle lives as long as the supervisor, so if the supervisor dies the agent tree dies
+    too. shortcut: a process spawned in the instant before assignment escapes the job; use
+    CREATE_SUSPENDED + resume if that ever matters.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _BasicLimit(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOps", "WriteOps", "OtherOps",
+                                                     "ReadBytes", "WriteBytes", "OtherBytes")]
+
+    class _ExtendedLimit(ctypes.Structure):
+        _fields_ = [("Basic", _BasicLimit), ("Io", _IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtendedLimit()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(int(proc._handle))):
+            k32.CloseHandle(wintypes.HANDLE(job))
+            return None
+        return job
+    except Exception:  # noqa: BLE001  best effort; taskkill /T below still reaps the tree
+        return None
+
+
+def _windows_kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the agent and every descendant (claude/codex children, MCP server)."""
+    job = getattr(proc, "_angerona_job", None)
+    if job:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32")
+            k32.TerminateJobObject(wintypes.HANDLE(job), 1)
+            k32.CloseHandle(wintypes.HANDLE(job))
+            proc._angerona_job = None
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _terminate_process_group(proc: subprocess.Popen) -> None:
     """Terminate a process group, escalating after a bounded grace period."""
     if os.name == "nt":
@@ -2959,10 +3055,8 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
             proc.terminate()
             proc.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            pass
+        _windows_kill_tree(proc)  # terminate() reaches only the direct child
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -3019,6 +3113,13 @@ def _stream_process_unobserved(
 
     Reported elapsed time also includes trusted preparation and cleanup.
     """
+    if os.name == "nt" and (
+        recovery_seed is not None
+        or env.get("ANGERONA_REQUIRE_AGENT_FS_SANDBOX") == "1"
+        or env.get("ANGERONA_CONTEXT_RECOVERY_ACTIVE") == "1"
+    ):
+        # These modes hand sealed fds, an AF_UNIX broker and a bwrap sandbox to the agent.
+        raise RuntimeError("isolated/recovery agent dispatch requires Linux with bubblewrap")
     input_text, trusted_input_fds = _materialize_recovery_inputs(input_text)
     recovery_seed_fd = -1
     if recovery_seed is not None:
@@ -3131,19 +3232,33 @@ def _stream_process_unobserved(
             network_fds + tuple(auth_seed_fds.values()) + trusted_input_fds
             + ((recovery_seed_fd,) if recovery_seed_fd >= 0 else ())
         )
+        if os.name == "nt":
+            # No preexec/pass_fds on Windows: a kill-on-close Job Object stands in for
+            # PR_SET_PDEATHSIG and lets us kill the whole claude/codex/MCP tree.
+            platform_kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            popen_args = _windows_native_argv(list(popen_args))
+        else:
+            platform_kwargs = {
+                "start_new_session": True,
+                "preexec_fn": _parent_death_signal_preexec(os.getpid()),
+                "pass_fds": inherited_fds,
+            }
         proc = subprocess.Popen(
             popen_args,
             stdin=subprocess.PIPE if input_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # Prompts carry Unicode markers; Windows would otherwise default to cp1252.
+            encoding="utf-8",
+            errors="replace",
             cwd=cwd,
             env=env,
             bufsize=1,
-            start_new_session=True,
-            preexec_fn=_parent_death_signal_preexec(os.getpid()),
-            pass_fds=inherited_fds,
+            **platform_kwargs,
         )
+        if os.name == "nt":
+            proc._angerona_job = _windows_kill_on_close_job(proc)
         process_started = time.monotonic()
         last_activity = process_started
         if network_broker is not None:
@@ -3376,10 +3491,7 @@ def _stream_process_unobserved(
 
     rc = proc.wait()
     if os.name == "nt":
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _windows_kill_tree(proc)  # reap grandchildren the agent left behind
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

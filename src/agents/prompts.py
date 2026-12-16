@@ -104,7 +104,9 @@ METHOD (follow it):
    verify/dynamic); one source is only "likely".
 4. Do not guess: `record_unknown` open questions, `resolve_unknown` them with evidence; the final
    report lists every open unknown.
-5. A result marked [repeat #N] means change approach. After 2-3 failures switch static<->dynamic.
+5. Memory: after triage, `search_case_notes` with the runtime/protection tags (hints only); when done,
+   `save_case_note` with tags, what worked and pitfalls (no secrets or flags).
+6. A result marked [repeat #N] means change approach. After 2-3 failures switch static<->dynamic.
    Over 30 calls on one sub-question: stop and report findings, unknowns and next steps.
 """
 

@@ -26,6 +26,7 @@ import errno
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -184,6 +185,8 @@ class WorkerLeaseStore:
         with open(tmp, "rb") as f:
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        if os.name == "nt":
+            return  # directories cannot be opened for fsync on Windows; NTFS journals renames
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(dir_fd)
@@ -272,6 +275,13 @@ class WorkerWatchdog:
         target = self._target_pid or (lease.pid if lease else None)
         if target is None or target == os.getpid():
             return  # avoid suicide loops in tests / caller handles finalization
+        if os.name == "nt":
+            # os.kill(pid, 0) TERMINATES on Windows and killpg does not exist: kill the tree.
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(target)], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return
         try:
             os.killpg(target, signal.SIGTERM)
         except OSError as exc:
