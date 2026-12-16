@@ -140,7 +140,17 @@ def get_profile(name: str | None = None, path: Path | None = None) -> AIProfile:
     raw = store["profiles"].get(key)
     if raw is None:
         raise ValueError(f"unknown AI profile {key!r}; have: {', '.join(store['profiles']) or 'none'}")
-    profile = AIProfile(**raw)
+    try:
+        profile = AIProfile(**raw)
+    except TypeError as exc:
+        # Unknown keys in the store (newer/older format) must surface as a
+        # clear profile error, not escape the ValueError handlers callers write.
+        known = {f for f in AIProfile.__dataclass_fields__}
+        unknown = sorted(set(raw) - known)
+        raise ValueError(
+            f"AI profile {key!r} has unsupported fields {unknown} "
+            f"(known: {sorted(known)}); edit or re-add the profile"
+        ) from exc
     profile.validate()
     return profile
 

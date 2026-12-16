@@ -103,7 +103,13 @@ _STATIC_LANES: dict[str, tuple[str, bool, str]] = {
 def _lane_root(binary: Path) -> Path:
     from ..config import state_home
 
-    digest = hashlib.sha256(str(binary).encode("utf-8")).hexdigest()[:16]
+    # Key by CONTENT sha256, not path: the same sample moved to a different
+    # path must find its earlier case notes (RE_METHODOLOGY §7). Falls back
+    # to the path digest only when the file cannot be read.
+    try:
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()[:16]
+    except OSError:
+        digest = hashlib.sha256(str(binary).encode("utf-8")).hexdigest()[:16]
     return state_home() / "lanes" / digest
 
 

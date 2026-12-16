@@ -2001,6 +2001,15 @@ def _workspace_sandbox_command(
             raise RuntimeError(
                 "context recovery filesystem sandbox is unavailable: bwrap not found"
             )
+        # The agent runs with permission bypass; without a filesystem
+        # sandbox that combination must be an explicit operator opt-in,
+        # not a stderr warning (fail closed on unsandboxed hosts).
+        if env.get("ANGERONA_ALLOW_UNSANDBOXED_AGENT") != "1":
+            raise RuntimeError(
+                "agent FS sandbox unavailable (bwrap not found) and the agent "
+                "runs with permission bypass; set ANGERONA_ALLOW_UNSANDBOXED_AGENT=1 "
+                "to run unsandboxed on this host"
+            )
         return args
 
     run_cwd = Path(cwd).expanduser().resolve()
@@ -2978,6 +2987,16 @@ def _windows_native_argv(argv: list[str]) -> list[str]:
     for cand in candidates:
         if cand.stem.lower() == stem and cand.is_file():
             return [str(cand), *argv[1:]]
+    if found.lower().endswith((".cmd", ".bat")):
+        # No native executable exists: executing the shim would route every
+        # argv element through cmd.exe re-parsing (&, |, %VAR% become live).
+        # The "no cmd.exe argument parsing" invariant is a security boundary,
+        # so fail closed instead of silently degrading.
+        raise RuntimeError(
+            f"{exe} on this Windows host is only a .cmd shim with no native "
+            ".exe found; refusing to execute it through cmd.exe. Reinstall "
+            "the CLI so its native .exe is present (npm package ships one)."
+        )
     return [found, *argv[1:]]
 
 
@@ -4117,7 +4136,19 @@ class ClaudeCodeAgent:
             stderr_parts.append(err)
             attempt_events = events[attempt_start:]
             if not final_text:
-                final_text = _last_assistant_text(attempt_events) or err.strip()[-1000:]
+                # #1 (critique R1) for the Claude path too: never promote agent
+                # stderr as a report. A fixed label only — provider text never
+                # reaches model context or persisted artifacts.
+                final_text = _last_assistant_text(attempt_events)
+                if not final_text and rc != 0:
+                    from .retry_harness import _DENY_RE
+
+                    refused = _DENY_RE.search("\n".join([out[-20_000:], err]))
+                    final_text = (
+                        f"[agent-error rc={rc}] provider refused the request (quota, auth or limit); "
+                        "no model output produced" if refused
+                        else f"[agent-error rc={rc}] no model output produced"
+                    )
             if rc == 0:
                 _record_retry_terminal(
                     retry_session, events, on_event, kind="success",
@@ -4330,7 +4361,9 @@ class ClaudeCodeAgent:
         if retry_ledger is not None:
             retry_ledger.close()
         return AgentResult(
-            ok=rc == 0,
+            # rc==0 with no assistant text is not a report: fail the worker
+            # instead of promoting an empty/garbage "success" (critique R1).
+            ok=rc == 0 and bool(final_text.strip()),
             final_text=final_text,
             events=events,
             returncode=rc,

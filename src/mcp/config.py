@@ -42,6 +42,14 @@ GHIDRA_TOOL_NAMES = [
     # BinDiff structural verification (the "reality anchor")
     "bindiff_match", "verify_understanding", "verify_reconstruction", "verify_claims",
     "verify_capabilities",
+    # Static lanes + investigation memory taught by docs/RE_METHODOLOGY.md —
+    # without these, --permission-mode acceptEdits denies the documented
+    # method end to end.
+    "triage_target", "detect_compiler", "unpack_target", "go_summary", "dotnet_unpack",
+    "pyinstaller_extract", "pyc_decompile", "flutter_inspect", "obfuscation_triage",
+    "record_unknown", "list_unknowns", "resolve_unknown",
+    "read_bytes", "list_lane_files", "read_text",
+    "save_case_note", "search_case_notes",
 ]
 
 # idalib-mcp tools (management + read + common modification). Not exhaustive — the
@@ -59,6 +67,12 @@ IDA_TOOL_NAMES = [
     # BinDiff structural verification (parity with Ghidra mode)
     "bindiff_match", "verify_understanding", "verify_reconstruction", "verify_claims",
     "verify_capabilities",
+    # Static lanes + investigation memory (parity with Ghidra mode)
+    "triage_target", "detect_compiler", "unpack_target", "go_summary", "dotnet_unpack",
+    "pyinstaller_extract", "pyc_decompile", "flutter_inspect", "obfuscation_triage",
+    "record_unknown", "list_unknowns", "resolve_unknown",
+    "read_bytes", "list_lane_files", "read_text",
+    "save_case_note", "search_case_notes",
 ]
 
 

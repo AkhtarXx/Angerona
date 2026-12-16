@@ -639,6 +639,13 @@ class SupervisorLoop:
         pinned = os.environ.get("ANGERONA_PINNED_AGENT", "").strip()
         if pinned:
             # An AI profile names the user's chosen mind: never fail over to another vendor.
+            # Preflight-validate so a typo or a missing CLI fails once, here,
+            # instead of as a per-dispatch RuntimeError for every worker.
+            if configured_agents and pinned not in configured_agents:
+                raise ValueError(
+                    f"ANGERONA_PINNED_AGENT={pinned!r} is not an available agent "
+                    f"(have: {', '.join(sorted(configured_agents))})"
+                )
             self.available_agents = frozenset({pinned})
         self.defer_workspace_finish = bool(defer_workspace_finish)
         self._state_lock = threading.RLock()

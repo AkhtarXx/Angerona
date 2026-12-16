@@ -14,16 +14,12 @@
     "detected_language": "python",
     "detected_compiler": "pyinstaller",
     "detected_stripped": true,
-    "packing_strength": 0.965,
+    "packing_strength": 0.9,
     "packing_family": "pyinstaller",
     "packing_signals": [
       {
         "name": "high-entropy-section",
         "note": ".rsrc entropy=7.35"
-      },
-      {
-        "name": "raw-vs-virtual-expansion",
-        "note": ".data vsize=18644 vs raw=3072"
       },
       {
         "name": "overlay-anomaly",
@@ -120,10 +116,6 @@
     "packing_family": "dotnet-aot",
     "packing_signals": [
       {
-        "name": "raw-vs-virtual-expansion",
-        "note": ".data vsize=62680 vs raw=7168"
-      },
-      {
         "name": "import-table-present",
         "note": "import table found; only 1-8 resolved imports typical of packing"
       },
@@ -133,7 +125,7 @@
       },
       {
         "name": "runtime-image-dotnet-aot",
-        "note": ".NET NativeAOT runtime image; section entropy is not a packer signal"
+        "note": ".NET NativeAOT / single-file runtime image; section entropy is not a packer signal"
       }
     ],
     "evidence": [

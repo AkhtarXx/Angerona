@@ -5,6 +5,18 @@ filesystem blockers so the deterministic workspace, evidence, export staging,
 and CLI layers can run natively. Full `full-re` still requires a Linux/WSL host
 because the Ghidra/IDA parser sandbox and agent sandbox are POSIX-based.
 
+## Agent sandbox on Windows (Wave 4 change)
+
+The Claude/Codex agent CLIs run with permission bypass, so the filesystem
+sandbox (bubblewrap) is the containment boundary. **Windows has no bwrap**,
+and running a permission-bypass agent with no sandbox is now **fail-closed**:
+set `ANGERONA_ALLOW_UNSANDBOXED_AGENT=1` to opt in explicitly on a host
+without bwrap. Previously this downgraded silently with only a stderr
+warning. `ANGERONA_PINNED_AGENT` is also preflight-validated against the
+available agents, and `.cmd`-shim-only CLI installs are refused (the "no
+cmd.exe argument parsing" invariant is a security boundary — reinstall the
+CLI so its native `.exe` is present).
+
 ## What works natively now
 
 - `python -m src.cli --help` under a pipe or redirected stdout (UTF-8

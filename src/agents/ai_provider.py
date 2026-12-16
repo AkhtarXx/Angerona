@@ -137,6 +137,11 @@ class OpenAICompatibleProvider:
         except urllib.error.HTTPError as exc:
             body = exc.read(500).decode("utf-8", errors="replace")
             body = re.sub(r"Bearer\s+\S+", "Bearer <redacted>", body)
+            body = re.sub(r"sk-[A-Za-z0-9_\-]{10,}", "<redacted>", body)
+            body = re.sub(r"gsk_[A-Za-z0-9_\-]{10,}", "<redacted>", body)
+            body = re.sub(r"xai-[A-Za-z0-9_\-]{10,}", "<redacted>", body)
+            body = re.sub(r"AIza[A-Za-z0-9_\-]{10,}", "<redacted>", body)
+            body = re.sub(r"(api[_-]?key[\"' _=:]{0,4})[A-Za-z0-9_\-\.]{16,}", r"\1<redacted>", body)
             body = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", body)
             raise RuntimeError(
                 f"OpenAI-compatible provider HTTP {exc.code}: {body}"

@@ -198,6 +198,7 @@ class RecoveredGlobal:
     extern_decl: str
     definition_c: str
     value_preview: str
+    relocated: bool = False  # pointer slots filled from dynamic relocations
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -370,11 +371,26 @@ def recover_binary_globals(
         return None
 
     # Decompiler names carry the decompiler's image base: Ghidra loads PIE/ET_DYN at 0x100000,
-    # so DAT_001060bd lives at file vaddr 0x60bd. Pick the bias that maps the most references.
-    load_bias = max(
-        (0, 0x100000, 0x10000, 0x400000, 0x8048000),
-        key=lambda bias: sum(1 for a in dat_refs_by_addr if a >= bias and _find_sec_raw(a - bias)),
-    )
+    # so DAT_001060bd lives at file vaddr 0x60bd. For ET_EXEC the decompiler
+    # honors the ELF's own absolute addresses, so the bias is structurally 0;
+    # for ET_DYN the base is the decompiler's runtime choice (not in the ELF),
+    # so keep the reference vote there — with the header check as a guard, a
+    # large .bss can no longer outvote the ELF type on non-PIE targets.
+    is_non_pie = False
+    try:
+        from elftools.elf.elffile import ELFFile
+
+        with open(str(binary_path), "rb") as fh:
+            is_non_pie = ELFFile(fh).header["e_type"] == "ET_EXEC"
+    except Exception:
+        is_non_pie = False
+    if is_non_pie and any(_find_sec_raw(a) for a in dat_refs_by_addr):
+        load_bias = 0
+    else:
+        load_bias = max(
+            (0, 0x100000, 0x10000, 0x400000, 0x8048000),
+            key=lambda bias: sum(1 for a in dat_refs_by_addr if a >= bias and _find_sec_raw(a - bias)),
+        )
     # Work in file virtual addresses from here on; the DAT_* names stay as the decompiler wrote them.
     dat_refs_by_addr = {a - load_bias: tok for a, tok in dat_refs_by_addr.items() if a >= load_bias}
     _find_sec = _find_sec_raw
@@ -669,6 +685,7 @@ def recover_binary_globals(
             c_type="void *", array_len=None, extern_decl=f"extern void *{name};",
             definition_c=f"void *{name} = (void *)&{tgt.c_name};  /* RELATIVE reloc -> {hex(target)} */",
             value_preview=f"&{tgt.c_name}",
+            relocated=True,
         ))
 
     # Render extern header declarations + globals.c + LLM prompt summary

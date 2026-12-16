@@ -66,6 +66,35 @@ def test_auth_failure_reroutes_analyst_to_available_alternate(tmp_path):
     assert spawned[0].functions == ["f"]
 
 
+def test_codex_usage_limit_refusal_classifies_as_provider_quota():
+    # Regression: the exact Codex CLI string ("You've hit your usage limit")
+    # arrives in a turn.failed event; it must classify as provider_quota
+    # (reroute), not runtime_failure (stop). Before the fix, _QUOTA_RE lacked
+    # the "hit your usage limit" alternative and turn.failed was not a
+    # trusted event type.
+    result = AgentResult(
+        ok=False, final_text="[agent-error rc=1] no model output produced",
+        events=[{"type": "turn.failed", "error": "You've hit your usage limit"}],
+        returncode=1, raw_stderr="",
+    )
+    failure = classify_agent_failure(result, stage="analyst", source_agent="codex")
+    assert failure.category == "provider_quota"
+    assert failure.action == "reroute"
+
+
+def test_quota_regex_matches_provider_usage_limit_strings():
+    from src.agents.respawn_policy import _QUOTA_RE
+
+    for text in (
+        "You've hit your usage limit",
+        "You've reached your usage limit",
+        "usage limit exceeded",
+        "insufficient credit",
+        "balance too low",
+    ):
+        assert _QUOTA_RE.search(text), text
+
+
 def test_reviewer_failure_reroutes_only_reviewer(tmp_path):
     sup = _supervisor(tmp_path)
     spec = WorkerSpec(id="w1", title="slice", functions=["f"], agent="claude")

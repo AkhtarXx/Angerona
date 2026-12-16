@@ -4,7 +4,7 @@
 
 | Name | Expected | Format/arch | Language | Compiler/runtime | Stripped | Packing | Family | Pass |
 |---|---|---|---|---|---|---|---|---|
-| frog | python | pe/i386 | python | pyinstaller | true | 0.965 | pyinstaller | PASS |
+| frog | python | pe/i386 | python | pyinstaller | true | 0.9 | pyinstaller | PASS |
 | checksum | go | pe/x86_64 | go | go | false | 0.15 | go-runtime | PASS |
 | fullspeed | csharp | pe/x86_64 | csharp | dotnet-aot | true | 0.15 | dotnet-aot | PASS |
 | x86perm | c | elf/x86_64 | c | gcc | false | 0.719 | encrypted | PASS |

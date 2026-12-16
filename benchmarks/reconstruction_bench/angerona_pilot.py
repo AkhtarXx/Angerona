@@ -32,6 +32,15 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _count_journal_lines(path: Path) -> int:
+    """Entry count of a journal file (0 on any read error)."""
+    try:
+        with path.open("rb") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        return 0
+
+
 def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_seconds: float | None,
         parallel: int = 4, resume: bool = False,
         max_rounds: int, only: list[str] | None) -> dict:
@@ -52,11 +61,29 @@ def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_
             raise RuntimeError(f"{name}: target bytes differ from the frozen plan")
         cases = inputs[name]
         dev = _DEV_INPUTS[name]
+        # Freeze integrity: the evaluation suite itself must match the digest
+        # and count frozen in the plan (mirrors score_ida_pilot), not just
+        # the target bytes.
+        executed_suite_digest = digest(cases)
+        if executed_suite_digest != case["suite_sha256"]:
+            raise RuntimeError(
+                f"{name}: evaluation suite digest {executed_suite_digest} differs from the "
+                f"frozen plan {case['suite_sha256']}"
+            )
+        expected_count = case.get("case_count")
+        if expected_count is not None and len(cases) != int(expected_count):
+            raise RuntimeError(
+                f"{name}: evaluation suite has {len(cases)} cases, plan froze {expected_count}"
+            )
         if any(json.dumps(d, sort_keys=True) == json.dumps(c, sort_keys=True) for d in dev for c in cases):
             raise RuntimeError(f"{name}: a dev input leaks into the evaluation suite")
-        # Resume from the newest earlier workspace of this case (journal survives crashes/restarts).
-        prior = sorted((pilot / name / "angerona").glob("*/raw/_reconstruct_stage/journal.jsonl"),
-                       key=lambda p: p.stat().st_mtime) if resume else []
+        # Resume from the most complete earlier journal of this case (journal
+        # survives crashes/restarts). "Most complete" wins over "newest" so a
+        # crash right after workspace creation cannot shadow a fuller journal.
+        prior = sorted(
+            (pilot / name / "angerona").glob("*/raw/_reconstruct_stage/journal.jsonl"),
+            key=lambda p: (_count_journal_lines(p), p.stat().st_mtime),
+        ) if resume else []
         resume_from = str(prior[-1].parents[2]) if prior else None
         client = build_chat_provider(profile)
         rcfg = ReconstructConfig(
@@ -76,14 +103,25 @@ def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_
                                      progress_cb=lambda m, n=name: print(f"[{n}] {m}", flush=True))
             if res.whole_project_compiled and res.rebuilt_binary:
                 status = "strict_link_passed"
-            elif res.whole_build_status not in ("not_run", ""):
+            elif res.whole_build_status in ("not_run", "", "not_run_no_compiler", "no_entrypoint"):
+                # Infrastructure never produced a candidate build: not a
+                # strict-link failure of the candidate.
+                status = "unavailable"
+                if not error:
+                    error = f"whole_build_status={res.whole_build_status}"
+            else:
                 status = "strict_link_failed"
         except Exception as exc:  # noqa: BLE001  record the failure, keep the case in the denominator
             error = f"{type(exc).__name__}: {exc}"[:2000]
-        behavior = (program_cli_diff(original, Path(res.rebuilt_binary), cases, **limits)
-                    if status == "strict_link_passed" else None)
+        behavior = None
+        if status == "strict_link_passed" and res and res.rebuilt_binary:
+            try:
+                behavior = program_cli_diff(original, Path(res.rebuilt_binary), cases, **limits)
+            except Exception as exc:  # noqa: BLE001  eval crash must not drop the case
+                error = (error + " | eval: " if error else "eval: ") + f"{type(exc).__name__}: {exc}"[:500]
         rows.append({
             "case_id": name, "target_sha256": case["target_sha256"], "suite_sha256": case["suite_sha256"],
+            "executed_suite_sha256": executed_suite_digest,
             "build_status": status, "matched": behavior.cases_passed if behavior else 0,
             "diverged": len(behavior.mismatches) if behavior else 0,
             "unevaluable": behavior.cases_unevaluable if behavior else len(cases),

@@ -540,6 +540,75 @@ real-device fleet, Solana account/CPI/PDA rule pack and runtime qualification.
 6. Graph persistence and checkpoint wiring.
 7. Head-to-head benchmark and Wave 2 expert reviews.
 
+## Wave 4 review outcomes (agent toolset + campaign methodology)
+
+Two reviews of the newest work (BYO-model agent toolset, whole-program
+campaign) landed; both scored **7/10**.
+
+**Agent RE toolset review (7/10)** — verified all 13
+RE_METHODOLOGY-referenced tools exist and are wired; no command-injection
+path through profile fields; secrets stay in env vars/creds files. Fixes
+landed in response:
+
+- **Quota regex sync**: `respawn_policy._QUOTA_RE` now matches the exact
+  Codex string ("You've hit your usage limit") and `turn.failed` is a
+  trusted event type — a Codex quota refusal in an unpinned swarm now
+  classifies as `provider_quota → reroute` instead of
+  `runtime_failure → stop` (the 692f357 label was cosmetic for the
+  policy layer). Regression test added with the exact provider string.
+- **Claude stderr leak closed**: `ClaudeCodeAgent` no longer promotes
+  agent stderr as a report (fixed `[agent-error rc=N]` label only, mirroring
+  the Codex path), and `ok` now requires non-empty assistant text.
+- **Windows `.cmd` shim refused**: `_windows_native_argv` raises instead of
+  falling back to a `.cmd` shim (cmd.exe re-parsing of `--system-prompt`/
+  `--model` argv is a security boundary, not an inconvenience).
+- **Unsandboxed agent runs fail closed**: without bwrap the
+  permission-bypass agent requires explicit
+  `ANGERONA_ALLOW_UNSANDBOXED_AGENT=1`.
+- **redact_secrets extended**: `sk-`, `gsk_`, `xai-`, `AIza`, generic
+  `api_key` shapes now redacted in both the Cloudflare and
+  OpenAI-compatible error paths.
+- **Permission allowlists complete**: the 19 static-lane + memory tools
+  from RE_METHODOLOGY are now in `GHIDRA_TOOL_NAMES`/`IDA_TOOL_NAMES`
+  (`--permission-mode acceptEdits` no longer denies the documented method).
+- **Case notes keyed by content sha256** (path moves keep the notebook),
+  **pinned-agent preflight validation**, **`get_profile` TypeError →
+  clear ValueError**.
+- Remaining (documented, not fixed): CLI chat providers have no default
+  wall-clock bound in the injected-client path; Codex usage ledgering
+  only reads `turn.completed`.
+
+**Campaign methodology review (7/10)** — verified the 97% power claim
+exactly, the dev/eval input disjointness, and honest claim discipline.
+Fixes landed:
+
+- **Freeze integrity**: the candidate runner now asserts the evaluation
+  suite digest AND count against the frozen plan (previously only target
+  bytes were checked) and records the digest of the inputs actually
+  executed per row.
+- **Resume picks the most complete journal** (entry count, then mtime) —
+  a crash right after workspace creation can no longer shadow a fuller
+  journal.
+- **Status classification**: `not_run_no_compiler` / `no_entrypoint` are
+  `unavailable` (infrastructure), not `strict_link_failed`; the held-out
+  evaluation step is wrapped so a transient sandbox error cannot drop a
+  case from the denominator.
+- **`PTR_DAT_*` stub fix**: the link-stub generator now emits a data
+  object for relocation-relocated pointer slots instead of a weak
+  function stub.
+- **Load-bias structural check**: ET_EXEC targets resolve the decompiler
+  bias to 0 from the ELF header (vote only for ET_DYN, where the base is
+  the decompiler's runtime choice).
+- **Pointer-slot memcpy guard**: type-conflict repair never copies raw
+  file bytes into pointer-typed objects in relocated sections (those are
+  link-time vaddrs from the original binary); relocation recovery
+  re-points them instead.
+- Remaining (documented, not fixed): protocol asymmetry (candidate
+  self-selects compiler/flags vs baselines pinned to `-O2` — needs a
+  declared build policy in the plan), SHT_REL/non-PIE pointer slots,
+  renamed-global aliasing fixpoint, non-ASCII `.rodata` truncation,
+  preregistration multiplicity/interim-look policies.
+
 ## Wave 3 review outcomes + flagship capability
 
 Five rate-limited Wave 2 agents were relaunched and all completed:

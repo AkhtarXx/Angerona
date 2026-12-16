@@ -1271,7 +1271,13 @@ def _synthesize_link_stubs(stderr: str, stage_dir: Path) -> Path | None:
         return None
     lines = ['#include "reconstructed_types.h"', ""]
     for name in sorted(names):
-        if name.startswith("DAT_") or name.startswith("_DAT_"):
+        if name.startswith("PTR_DAT_") or name.startswith("_PTR_DAT_"):
+            # Ghidra names relocation-relocated pointer slots PTR_DAT_*: these
+            # are data objects, not functions. A weak function stub here
+            # would make data usage fail to compile or silently become a
+            # function pointer.
+            lines.append(f"__attribute__((weak)) void *{name};")
+        elif name.startswith("DAT_") or name.startswith("_DAT_"):
             lines.append(f"__attribute__((weak)) uintptr_t {name};")
         elif name in {"WinMain", "wWinMain"}:
             lines.append(
@@ -1405,9 +1411,17 @@ def _reconcile_global_types(stderr: str, project_dir: Path, binary: Path, global
             raw = read_va(data, g.address, g.size) if g.size and g.section != ".bss" else b""
         except ValueError:
             raw = b""
-        if raw.strip(b"\0"):
+        # Never memcpy raw file bytes into pointer-valued objects: in a PIE
+        # those bytes are link-time vaddrs from the ORIGINAL binary and are
+        # meaningless in a re-linked rebuild (the PTR_DAT recovery path
+        # re-points such slots at the recovered target symbol instead).
+        is_pointer_typed = "*" in ctype.replace(" ", "") or ctype.strip().endswith("*")
+        if raw.strip(b"\0") and not (is_pointer_typed and g.relocated):
             ctors.append(f"    {{ static const unsigned char b[] = {{{', '.join(str(x) for x in raw)}}};\n"
                          f"      memcpy((void *)&{name}, b, sizeof b < sizeof {name} ? sizeof b : sizeof {name}); }}")
+        elif is_pointer_typed and g.relocated:
+            repairs.append({"symbol": name,
+                           "resolution": f"pointer object in a relocated section; bytes left to relocation recovery (type {ctype}{dims})"})
         repairs.append({"symbol": name, "resolution": f"retyped to model type {ctype}{dims}"})
     if ctors:
         gtext += ("\n#include <string.h>\n__attribute__((constructor)) static void angerona_init_globals(void)\n{\n"

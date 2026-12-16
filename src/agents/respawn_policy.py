@@ -77,6 +77,7 @@ _QUOTA_RE = re.compile(
     r"(?i)(?:billing|insufficient[_ -]?(?:credit|fund|quota)|"
     r"quota[_ -]?(?:exceeded|exhausted|limit[_ -]?(?:reached|exceeded))|"
     r"usage[_ -]?(?:exhausted|limit[_ -]?(?:reached|exceeded))|"
+    r"(?:hit|reached|exceeded)[_ ]your[_ ](?:usage|rate|spend|token)[_ -]?limit|"
     r"spend[_ -]?limit|credits?[_ -]?(?:exhausted|insufficient)|"
     r"balance[_ -]?too[_ -]?low)"
 )
@@ -183,7 +184,7 @@ def _trusted_text(events: Sequence[Mapping[str, object]], stderr: str) -> str:
         if not isinstance(event, Mapping):
             continue
         if event.get("type") in {
-            "error", "angerona_agent_retry", "angerona_context_recovery",
+            "error", "turn.failed", "angerona_agent_retry", "angerona_context_recovery",
             "angerona_audit_budget",
         }:
             try:

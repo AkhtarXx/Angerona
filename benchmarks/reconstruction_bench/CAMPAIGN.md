@@ -101,5 +101,13 @@ two disagree, and aliasing globals the model renamed (`exit_failure`) to the obj
 replaced. One symbol (`program_name`) had no mapping and was zero-initialised; the held-out
 suite still matched because `main` sets it before use.
 
+Post-review hardening (landed after these dev runs; does not change their
+recorded results): the candidate runner now asserts the evaluation-suite
+digest and count against the frozen plan and records the executed-suite
+digest per row; resume selects the most complete journal instead of the
+newest; infrastructure build failures (`not_run_no_compiler`,
+`no_entrypoint`) are recorded as `unavailable` rather than
+`strict_link_failed`; the evaluation step is failure-isolated per case.
+
 This is one development target, not a claim: the held-out study, the remaining pilot
 targets and an independent evaluator are still required (see the preregistration above).

@@ -34,7 +34,18 @@ CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
 _ACCOUNT_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _ACCOUNT_URL_RE = re.compile(r"/accounts/([0-9a-fA-F]{32})/")
 _BEARER_RE = re.compile(r"Bearer\s+([A-Za-z0-9_\-\.]{20,})")
-_SECRET_TOKEN_RE = re.compile(r"(cfat_[A-Za-z0-9_\-\.]{10,}|Bearer\s+[A-Za-z0-9_\-\.]{10,})")
+# Redact every common provider key shape, not just Cloudflare's: sk- (OpenAI
+# style, used by many gateways), gsk_ (Groq), xai- (xAI), Google AIza keys,
+# generic api_key assignments, and Cloudflare tokens.
+_SECRET_TOKEN_RE = re.compile(
+    r"(cfat_[A-Za-z0-9_\-\.]{10,}"
+    r"|sk-[A-Za-z0-9_\-]{10,}"
+    r"|gsk_[A-Za-z0-9_\-]{10,}"
+    r"|xai-[A-Za-z0-9_\-]{10,}"
+    r"|AIza[A-Za-z0-9_\-]{10,}"
+    r"|Bearer\s+[A-Za-z0-9_\-\.]{10,}"
+    r"|api[_-]?key[\"' _=:]{0,4}[A-Za-z0-9_\-\.]{16,})"
+)
 _CODE_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]+)?\s*\n(.*?)```", re.DOTALL)
 
 
