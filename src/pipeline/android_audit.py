@@ -396,14 +396,18 @@ def _run_lightweight_native_triage(
 
     if allow_ghidra:
         engine = None
-        try:
-            from src.engines.ghidra import GhidraEngine
+        # IDA Pro first (better Hex-Rays output on ARM/x86 .so), Ghidra as fallback.
+        for engine_name in ("ida", "ghidra"):
+            try:
+                from src.config import load_config
+                from src.engines import make_engine
 
-            candidate_engine = GhidraEngine()
-            if candidate_engine.status().get("ready"):
-                engine = candidate_engine
-        except Exception as exc:  # noqa: BLE001
-            ghidra_errors.append(f"ghidra unavailable: {type(exc).__name__}: {exc}")
+                candidate_engine = make_engine(load_config(engine_name))
+                if candidate_engine.status().get("ready"):
+                    engine = candidate_engine
+                    break
+            except Exception as exc:  # noqa: BLE001
+                ghidra_errors.append(f"{engine_name} unavailable: {type(exc).__name__}: {exc}")
 
         if engine is not None:
             analyze_params = inspect.signature(engine.analyze).parameters

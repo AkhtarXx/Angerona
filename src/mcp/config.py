@@ -149,6 +149,8 @@ def _target_scope_env(binary: str | None) -> dict[str, str]:
         "ANGERONA_TARGET_BINARY": str(path),
         "ANGERONA_REQUIRE_TARGET_BINARY": "1",
     }
+    if os.environ.get("ANGERONA_TARGET_COMPANIONS"):  # data files the user declared with --companion
+        env["ANGERONA_TARGET_COMPANIONS"] = os.environ["ANGERONA_TARGET_COMPANIONS"]
     try:
         h = hashlib.sha256()
         with path.open("rb") as fh:

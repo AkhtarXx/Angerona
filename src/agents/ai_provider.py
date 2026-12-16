@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .cloudflare_ai import AIResponse, CloudflareAIClient, UsageLedger
+from .cloudflare_ai import DEFAULT_STALL_SECONDS, AIResponse, CloudflareAIClient, UsageLedger, read_openai_stream
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -58,8 +58,11 @@ class OpenAICompatibleProvider:
     base_url: str
     api_key: str = field(repr=False)
     model: str
-    timeout: int = 120
+    timeout: int = 120          # non-streaming fallback only
     allow_remote: bool = False
+    effort_style: str = "none"
+    stall_timeout: float = DEFAULT_STALL_SECONDS  # abort only after this long with no bytes
+    wall_budget: float = 0.0    # 0 = let the model think as long as it streams  # "top" | "openrouter" | "none" (see ai_profiles.PRESETS)
 
     def __post_init__(self) -> None:
         parsed = urllib.parse.urlsplit(self.base_url)
@@ -75,19 +78,6 @@ class OpenAICompatibleProvider:
         self.base_url = self.base_url.rstrip("/")
         self.usage = UsageLedger()
 
-    def _read_capped(self, response: Any, limit: int = _MAX_RESPONSE_BYTES) -> bytes:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = response.read(min(64 * 1024, limit - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise RuntimeError("AI response exceeded the bounded body limit")
-            chunks.append(chunk)
-        return b"".join(chunks)
-
     def chat(
         self,
         conversation: list[dict[str, Any]],
@@ -97,12 +87,32 @@ class OpenAICompatibleProvider:
         temperature: float = 0.1,
         max_tokens: int = 16384,
     ) -> AIResponse:
-        payload = {
+        payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": conversation,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        effort = (thinking or "").strip().lower()
+        if effort and effort != "none":
+            if self.effort_style == "top":
+                payload["reasoning_effort"] = effort
+            elif self.effort_style == "openrouter":
+                payload["reasoning"] = {"effort": effort}
+        try:
+            return self._send(payload, model=model, thinking=thinking)
+        except RuntimeError as exc:
+            # Some models reject an effort value they do not support: retry once without it.
+            if ("reasoning" in payload or "reasoning_effort" in payload) and " 400:" in str(exc):
+                payload.pop("reasoning", None)
+                payload.pop("reasoning_effort", None)
+                return self._send(payload, model=model, thinking="")
+            raise
+
+    def _send(self, payload: dict[str, Any], *, model: str, thinking: str) -> AIResponse:
+        # Stream so a long max-effort answer is never cut by a socket timeout; servers that
+        # ignore "stream" answer with JSON, which read_openai_stream passes through.
+        payload = {**payload, "stream": True}
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -119,8 +129,11 @@ class OpenAICompatibleProvider:
         )
         started = time.monotonic()
         try:
-            with opener.open(request, timeout=self.timeout) as response:
-                raw = self._read_capped(response)
+            # The socket timeout is the stall detector: it only fires when no byte arrives.
+            with opener.open(request, timeout=self.stall_timeout) as response:
+                data = read_openai_stream(response, wall_budget=self.wall_budget,
+                                          max_chars=_MAX_RESPONSE_BYTES * 4,
+                                          token_stall=self.stall_timeout)
         except urllib.error.HTTPError as exc:
             body = exc.read(500).decode("utf-8", errors="replace")
             body = re.sub(r"Bearer\s+\S+", "Bearer <redacted>", body)
@@ -128,7 +141,6 @@ class OpenAICompatibleProvider:
             raise RuntimeError(
                 f"OpenAI-compatible provider HTTP {exc.code}: {body}"
             ) from exc
-        data = json.loads(raw.decode("utf-8"))
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("OpenAI-compatible provider returned no choices")
@@ -157,7 +169,8 @@ def resolve_ai_provider(
     thinking: str = "max",
     creds_file: str | None = None,
     timeout: int = 120,
-    sse_wall_budget: float = 900.0,
+    sse_wall_budget: float = 0.0,
+    stall_timeout: float = DEFAULT_STALL_SECONDS,
     api_base: str | None = None,
     api_key_env: str = "ANGERONA_AI_API_KEY",
     allow_remote: bool = False,
@@ -181,6 +194,8 @@ def resolve_ai_provider(
             model=model,
             timeout=timeout,
             allow_remote=allow_remote,
+            stall_timeout=stall_timeout,
+            wall_budget=sse_wall_budget,
         )
     if normalized not in {"cloudflare", "cf"}:
         raise ValueError(f"unknown AI provider: {provider!r}")
@@ -190,4 +205,5 @@ def resolve_ai_provider(
         default_thinking=thinking,
         timeout=timeout,
         sse_wall_budget=sse_wall_budget,
+        stall_timeout=stall_timeout,
     )

@@ -62,11 +62,9 @@ def _atomic(path: Path, payload: bytes) -> None:
                 or path.read_bytes() != payload
             ):
                 raise FileExistsError(f"refusing to replace immutable audit artifact: {path}")
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        from src.subprocess_observability import _fsync_dir
+
+        _fsync_dir(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 

@@ -186,6 +186,34 @@ LOCAL_TOOLS = [_BINARY_PROP, _DETONATE, _BINDIFF_MATCH, _VERIFY_UNDERSTANDING,
                _VERIFY_RECONSTRUCTION, _VERIFY_CLAIMS, _VERIFY_CAPABILITIES,
                _LINUX_RUNTIME_STATUS, _QEMU_USER_PLAN, _QEMU_TCG_PLUGIN_PLAN,
                _BPFTRACE_PLAN]
+
+# Static lanes, investigation memory and evidence ids are engine-agnostic: serve them from
+# the same implementation as the Ghidra server so IDA-mode agents get identical tools.
+# obfuscation_triage is left out here: it decompiles the whole target with Ghidra.
+_SHARED_TOOL_NAMES = ("triage_target", "detect_compiler", "unpack_target", "go_summary",
+                      "dotnet_unpack", "pyinstaller_extract", "pyc_decompile", "flutter_inspect",
+                      "record_unknown", "resolve_unknown", "list_unknowns", "read_bytes", "android_audit",
+                      "list_lane_files", "read_text")
+_shared_server = None
+
+
+def _shared():
+    global _shared_server
+    if _shared_server is None:
+        from .server import GhidraMCPServer
+
+        _shared_server = GhidraMCPServer(os.environ.get("ANGERONA_TARGET_BINARY") or None)
+    return _shared_server
+
+
+def _shared_specs() -> list[dict]:
+    try:
+        return [_shared().tools[n][0] for n in _SHARED_TOOL_NAMES]
+    except Exception:  # noqa: BLE001  Ghidra-side import problems must not break IDA mode
+        return []
+
+
+LOCAL_TOOLS += _shared_specs()
 LOCAL_TOOL_NAMES = {t["name"] for t in LOCAL_TOOLS}
 
 
@@ -203,6 +231,12 @@ def _is_relative_to(path: Path, root: Path) -> bool:
 
 def _handle_local(name: str, args: dict) -> tuple[str, bool]:
     """Run a locally-provided tool. Returns (text, is_error)."""
+    if name in _SHARED_TOOL_NAMES:
+        server = _shared()
+        try:
+            return server.tools[name][1](args), False
+        except Exception as exc:  # noqa: BLE001
+            return f"ERROR: {exc}", True
     try:
         if name == "linux_runtime_status":
             from ..execution.providers import ProviderRegistry
@@ -780,8 +814,12 @@ class IdaMcpProxy:
                 decision = self.tool_output_governor.process(
                     str(name), text, request_id=rid, is_error=is_error,
                 )
+                content = [{"type": "text", "text": mark_untrusted(decision.text)}]
+                if name in _SHARED_TOOL_NAMES and not is_error:  # separate item: output stays exact
+                    content.append({"type": "text",
+                                    "text": _shared()._evidence_header(str(name), arguments, text)})
                 self._emit({"jsonrpc": "2.0", "id": rid, "result": {
-                    "content": [{"type": "text", "text": mark_untrusted(decision.text)}],
+                    "content": content,
                     "isError": decision.is_error}})
                 return
             text, is_error = _validate_target_scope(str(name or ""), arguments)

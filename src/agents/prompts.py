@@ -89,6 +89,26 @@ RUN ISOLATION / SUPERVISOR CONTROL:
 """
 
 
+# Compact form of docs/RE_METHODOLOGY.md (also installed as skill/angerona-re-methodology).
+_METHODOLOGY = """
+METHOD (follow it):
+1. Triage and route first: `triage_target` (+ `detect_compiler`). Container/installer/APK or a big
+   overlay -> `unpack_target` and triage each carved child. Go -> `go_summary`. .NET -> `dotnet_unpack`.
+   PyInstaller -> `pyinstaller_extract` then `pyc_decompile`. Flutter -> `flutter_inspect`.
+   Packed/flattened/VM -> `obfuscation_triage` (when available) and decompile its top hits first.
+   Read imports before code: few imports + LoadLibrary/GetProcAddress/dlopen = runtime API
+   resolution; find the resolver. Packed code is unreadable until unpacked.
+2. End every stage with: Hypothesis / Evidence (evidence_ids) / Decision (continue, switch, stop).
+3. Every tool result carries an evidence_id; cite them. Report Observed, Inferred and Unknown
+   separately. "Validated" needs two independent evidences (e.g. code + xref/string, or static +
+   verify/dynamic); one source is only "likely".
+4. Do not guess: `record_unknown` open questions, `resolve_unknown` them with evidence; the final
+   report lists every open unknown.
+5. A result marked [repeat #N] means change approach. After 2-3 failures switch static<->dynamic.
+   Over 30 calls on one sub-question: stop and report findings, unknowns and next steps.
+"""
+
+
 def tools_guide(engine: str) -> str:
     if engine == "android":
         return (
@@ -98,7 +118,7 @@ def tools_guide(engine: str) -> str:
             "`android_artifacts/jadx_bridge/`. Use shell/read tools only for targeted, "
             "non-executing inspection. Never install or execute the APK."
         )
-    return _IDA_TOOLS if engine == "ida" else _GHIDRA_TOOLS
+    return (_IDA_TOOLS if engine == "ida" else _GHIDRA_TOOLS) + "\n" + _METHODOLOGY
 
 
 def first_step(engine: str) -> str:
@@ -301,6 +321,10 @@ Structure:
      - Confirm each one cites the correct source function/address and evidence path/hash.
      - If a reconstruction claims exact original source or lacks evidence tie-back, flag it.
      - Do not require reconstruction for low-value functions when the vulnerability status is already proven or rejected from binary evidence.
+  ## Evidence discipline
+     - Every claim cites evidence_ids; "validated" claims have two independent evidences.
+     - Observed / Inferred / Unknown are kept apart; open unknowns (`list_unknowns`) are reported,
+       not papered over with guesses. Any violation is NEEDS_WORK.
   ## Gaps to address   (only if NEEDS_WORK — specific, actionable items for the analyst)
 
 Decide if the report is complete, accurate, and free of material gaps. Then end your

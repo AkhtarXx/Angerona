@@ -45,6 +45,19 @@ def atomic_publish_directory(staging: Path, destination: Path) -> None:
         raise OSError("refusing to replace symlinked evidence destination")
     if not destination.exists():
         os.replace(staging, destination)
+    elif os.name == "nt":
+        # shortcut: Windows has no renameat2 exchange, so a crash between the two
+        # renames leaves the old tree at `.superseded-*` and no destination; readers
+        # fail closed (missing tree) rather than seeing a mixed one. Upgrade with
+        # MoveFileTransacted only if partial-window recovery is ever needed.
+        superseded = destination.with_name(f".{destination.name}.superseded-{os.getpid()}")
+        os.replace(destination, superseded)
+        try:
+            os.replace(staging, destination)
+        except OSError:
+            os.replace(superseded, destination)
+            raise
+        shutil.rmtree(superseded, ignore_errors=True)
     else:
         libc = ctypes.CDLL(None, use_errno=True)
         renameat2 = getattr(libc, "renameat2", None)
@@ -63,11 +76,18 @@ def atomic_publish_directory(staging: Path, destination: Path) -> None:
             raise OSError(err, os.strerror(err), str(destination))
         # After the exchange, staging names the superseded generation.
         shutil.rmtree(staging, ignore_errors=True)
-    directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    _fsync_dir(destination.parent)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make a rename durable. Windows cannot open directories for fsync (NTFS journals renames)."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(directory_fd)
+        os.fsync(fd)
     finally:
-        os.close(directory_fd)
+        os.close(fd)
 
 
 def persist_bounded_log(source: Path, destination: Path, *, limit: int = 4 * 1024**2) -> dict[str, object]:
@@ -92,11 +112,7 @@ def persist_bounded_log(source: Path, destination: Path, *, limit: int = 4 * 102
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
         os.chmod(destination, 0o600)
-        parent_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
+        _fsync_dir(destination.parent)
     finally:
         temporary.unlink(missing_ok=True)
     return {

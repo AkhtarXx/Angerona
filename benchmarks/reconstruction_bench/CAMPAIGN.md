@@ -75,3 +75,20 @@ python -m benchmarks.reconstruction_bench.score_ida_pilot /tmp/angerona-real-cli
 The pilot completed both stock baselines. Running the model-enabled candidate
 requires an authorized configured provider and a run budget. The held-out
 campaign also needs an independent evaluator and a qualified research baseline.
+
+## Angerona candidate on the pilot (2026-12-16, development run)
+
+The model-enabled candidate ran on the same frozen pilot plan (same `plan_sha256`, target
+bytes and evaluation suites as the baselines above). Runner:
+`benchmarks/reconstruction_bench/angerona_pilot.py`. The repair loop saw only separate dev
+inputs; all three evaluation inputs per target stayed held out until the rebuilt binary was
+final. Ghidra 12.1.3 export, Cloudflare Workers AI `@cf/deepseek-ai/deepseek-v4.1-flash-1214`
+at `reasoning_effort=max`, no wall-clock or cost cap, 4 functions reconstructed concurrently
+per call-graph wave, GCC 13.3.0 `-std=gnu11 -O2` strict link, sandboxed re-execution.
+
+| Target | Raw Ghidra | Raw IDA | Angerona | Functions | Wall | Model calls / est. cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rev` (util-linux, bsdextrautils) | strict link failed, 0/3 | strict link failed, 0/3 | **strict link passed, 3/3 matched** | 5/5 structurally verified | 104 min | 16 / $7.81 |
+
+This is one development target, not a claim: the held-out study, the remaining pilot
+targets and an independent evaluator are still required (see the preregistration above).

@@ -3745,6 +3745,10 @@ class ClaudeCodeAgent:
                 args += ["--allowedTools", ",".join(allowed_tools)]
         if model:
             args += ["--model", model]
+        # Set from an AI profile (`--ai-profile`); Claude Code documents --effort up to max.
+        agent_effort = os.environ.get("ANGERONA_AGENT_EFFORT", "").strip()
+        if agent_effort in {"low", "medium", "high", "xhigh", "max"}:
+            args += ["--effort", agent_effort]
 
         events: list[dict] = [{
             "type": "angerona_context_config",
@@ -4351,10 +4355,14 @@ class CodexAgent:
             base_args += [
                 "-c", f"mcp_servers.{server_name}.command={_toml_str(mcp_command)}",
                 "-c", f"mcp_servers.{server_name}.args={_toml_array(mcp_args)}",
+                # With --ask-for-approval never, Codex rejects MCP calls that need approval.
+                # Angerona's server is read-only by default and gates its write tool itself.
+                "-c", f"mcp_servers.{server_name}.default_tools_approval_mode=\"approve\"",
             ]
         base_args += ["-c", f"compact_prompt={_toml_str(context_config.compact_prompt)}"]
         if model:
             base_args += ["--model", model]
+        reasoning_effort = reasoning_effort or os.environ.get("ANGERONA_AGENT_EFFORT", "").strip() or None
         if reasoning_effort:
             if reasoning_effort not in {"low", "medium", "high", "xhigh", "max", "ultra"}:
                 raise ValueError(f"unsupported Codex reasoning effort: {reasoning_effort!r}")

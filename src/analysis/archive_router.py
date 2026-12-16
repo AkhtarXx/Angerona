@@ -61,6 +61,7 @@ class ChildEntry:
 @dataclass
 class RouteVerdict:
     root: Path
+    out_dir: Path | None = None                # where carved members go (default: beside root)
     depth_reached: int = 0
     bytes_extracted: int = 0
     children: list[ChildEntry] = field(default_factory=list)
@@ -429,6 +430,97 @@ def _route_cab_in_pe(
     return new_children
 
 
+_ZLIB_MIN_OUTPUT = 64          # smaller "streams" are noise, not files
+_ZLIB_MAX_STREAMS = 4096
+
+
+def pe_overlay_offset(data: bytes) -> int | None:
+    """File offset where a PE's overlay (bytes after the last section) starts, else None."""
+    try:
+        if data[:2] != b"MZ" or len(data) < 0x40:
+            return None
+        pe = int.from_bytes(data[0x3C:0x40], "little")
+        if data[pe:pe + 4] != b"PE\0\0":
+            return None
+        nsec = int.from_bytes(data[pe + 6:pe + 8], "little")
+        opt = int.from_bytes(data[pe + 20:pe + 22], "little")
+        sec = pe + 24 + opt
+        end = 0
+        for i in range(nsec):
+            row = data[sec + 40 * i:sec + 40 * i + 40]
+            if len(row) < 40:
+                return None
+            raw_size = int.from_bytes(row[16:20], "little")
+            raw_ptr = int.from_bytes(row[20:24], "little")
+            end = max(end, raw_ptr + raw_size)
+    except (IndexError, ValueError):
+        return None
+    return end if 0 < end < len(data) else None
+
+
+def carve_zlib_streams(blob: bytes) -> list[tuple[int, int, bytes]]:
+    """Find complete zlib streams in ``blob``: ``[(offset, compressed_len, data)]``.
+
+    Custom installers (e.g. IDM) store files as "small header + raw zlib stream"
+    with no standard archive around them. A 2-byte zlib header is weak evidence,
+    so a stream only counts if it inflates to the end and its Adler-32 checksum
+    matches (``decompressobj.eof``), which random bytes essentially never do.
+    """
+    found: list[tuple[int, int, bytes]] = []
+    view = memoryview(blob)  # no 12 MB slice copy per candidate offset
+    i = 0
+    while len(found) < _ZLIB_MAX_STREAMS:
+        j = blob.find(b"\x78", i)
+        if j < 0 or j + 2 > len(blob):
+            break
+        flg = blob[j + 1]
+        # RFC 1950: CMF*256+FLG divisible by 31, no preset dictionary (FDICT bit).
+        if (0x78 * 256 + flg) % 31 or flg & 0x20:
+            i = j + 1
+            continue
+        d = zlib.decompressobj()
+        try:
+            out = d.decompress(view[j:], _MAX_MEMBER_BYTES + 1)
+        except zlib.error:
+            i = j + 1
+            continue
+        if d.eof and _ZLIB_MIN_OUTPUT <= len(out) <= _MAX_MEMBER_BYTES:
+            used = len(blob) - j - len(d.unused_data)
+            found.append((j, used, out))
+            i = j + used
+        else:
+            i = j + 1
+    return found
+
+
+def _route_zlib_overlay(
+    path: Path,
+    data: bytes,
+    overlay_start: int,
+    out_root: Path,
+    verdict: RouteVerdict,
+    depth: int,
+) -> list[ChildEntry]:
+    """Carve raw zlib-compressed members from a PE overlay (custom installer payloads)."""
+    streams = carve_zlib_streams(data[overlay_start:])
+    if not streams:
+        return []
+    unrooted = out_root / f"_zlib_d{depth}_0x{abs(hash((str(path), depth))) & 0xFFFFFFFF:x}"
+    unrooted.mkdir(parents=True, exist_ok=True)
+    covered = sum(used for _, used, _ in streams)
+    verdict.unresolved.append(
+        f"zlib-overlay: {len(streams)} stream(s) cover {covered}/{len(data) - overlay_start} "
+        f"overlay bytes from 0x{overlay_start:x}; member names not recovered (custom header)"
+    )
+    children: list[ChildEntry] = []
+    for idx, (off, _used, payload) in enumerate(streams):
+        name = f"overlay_zlib_0x{overlay_start + off:x}"
+        child = _record_extracted_child(name, payload, path, unrooted, idx, verdict)
+        if child is not None:
+            children.append(child)
+    return children
+
+
 def _route_pyinstaller(
     path: Path,
     out_root: Path,
@@ -582,7 +674,7 @@ def _route_container(path: Path, depth: int = 0,
     data = path.read_bytes()
     profile = detect(data)
     new_children: list[ChildEntry] = []
-    out_root = Path(verdict.root.parent)
+    out_root = verdict.out_dir or Path(verdict.root.parent)
 
     if profile.family in ("zip", "apk"):
         try:
@@ -618,9 +710,15 @@ def _route_container(path: Path, depth: int = 0,
                     path, data, out_root, verdict, depth, verdict._seen_paths, cab_info
                 )
             else:
-                verdict.unresolved.append(
-                    f"no unpacker for family {profile.family} (depth={depth})"
-                )
+                overlay_start = pe_overlay_offset(data)
+                if overlay_start is not None:
+                    new_children = _route_zlib_overlay(
+                        path, data, overlay_start, out_root, verdict, depth
+                    )
+                if not new_children:
+                    verdict.unresolved.append(
+                        f"no unpacker for family {profile.family} (depth={depth})"
+                    )
     else:
         # Standalone MSCF CAB files whose magic may not yet be in signatures DB
         cab_info = inspect_embedded_cab(data) if data.startswith(_CAB_MAGIC) else None
@@ -640,12 +738,18 @@ def _route_container(path: Path, depth: int = 0,
     return verdict
 
 
-def route(path: str | Path) -> RouteVerdict:
-    """Public entry: recursively unpack an archive and return the route verdict."""
+def route(path: str | Path, out_dir: str | Path | None = None) -> RouteVerdict:
+    """Public entry: recursively unpack an archive and return the route verdict.
+
+    Carved members go under ``out_dir`` when given, else beside the input file.
+    """
     p = Path(path)
     if not p.is_file():
         return RouteVerdict(root=p, note=f"missing: {p}")
-    verdict = _route_container(p)
+    out = Path(out_dir).expanduser().resolve() if out_dir else None
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+    verdict = _route_container(p, verdict=RouteVerdict(root=p, out_dir=out))
     verdict.note = verdict.summary_line()
     # never emit a verdict without accounting for unresolved bytes
     if not verdict.children and not verdict.unresolved:

@@ -23,8 +23,9 @@ from .context_harness import ContextHarnessConfig
 from .retry_harness import RetryPolicy
 
 
-DEFAULT_MAX_CALLS = 64
-DEFAULT_MAX_WALL_SECONDS = 21_600.0
+# Quality first: no practical call cap and no audit wall clock unless the user sets one.
+DEFAULT_MAX_CALLS = 10_000
+DEFAULT_MAX_WALL_SECONDS = 0.0
 DEFAULT_CRITICAL_RESERVE_CALLS = 4
 DEFAULT_TOKEN_RESERVATION = 32_768
 DEFAULT_COST_RESERVATION_USD = 1.0

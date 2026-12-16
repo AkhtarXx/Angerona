@@ -114,6 +114,21 @@ CLOUDFLARE_REASONING_MODELS: tuple[ModelSpec, ...] = (
         description="DeepSeek-V4.1-Flash 552B MoE with 1M context and max reasoning.",
     ),
     ModelSpec(
+        # Newer snapshot of the same model (live on Workers AI 2026-12-15); same effort range.
+        model_id="@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        alias="deepseek-v4.1-flash-1214",
+        family="deepseek",
+        context_window=1_048_576,
+        supports_reasoning=True,
+        supported_efforts=("max", "high", "low", "none"),
+        max_effort="max",
+        supports_max_tokens=True,
+        role_strength="reviewer",
+        price_per_m_in=0.30,
+        price_per_m_out=1.20,
+        description="DeepSeek-V4.1-Flash (1214 snapshot) with 1M context and max reasoning.",
+    ),
+    ModelSpec(
         model_id="@cf/qwen/qwen3.8-27b",
         alias="qwen3.8-27b",
         family="qwen",
@@ -478,6 +493,86 @@ class UsageLedger:
         }
 
 
+DEFAULT_STALL_SECONDS = 600.0
+# Ceiling when max reasoning used every token and returned no answer (retry doubles up to this).
+MAX_OUTPUT_TOKENS = 131_072
+
+
+def read_openai_stream(resp: Any, *, wall_budget: float = 0.0, max_chars: int = 16_000_000,
+                       token_stall: float = 0.0) -> dict[str, Any]:
+    """Collect an OpenAI-style SSE chat stream into a non-streaming response dict.
+
+    There is no wall-clock limit unless ``wall_budget`` > 0: long max-effort reasoning
+    is allowed to finish. Stall detection is the socket read timeout set by the caller.
+    A JSON (non-stream) body is returned as-is.
+    """
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if "application/json" in ctype:
+        return json.loads(resp.read().decode("utf-8"))
+    t_start = time.monotonic()
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    finish_reason = ""
+    usage: dict[str, Any] = {}
+    model = ""
+    streamed = 0
+    last_token = time.monotonic()
+    lines = iter(resp)
+    while True:
+        try:
+            raw_line = next(lines)
+        except StopIteration:
+            break
+        except TimeoutError as exc:  # socket read timeout = the stream stalled
+            exc.streamed_chars = streamed
+            raise
+        if wall_budget > 0 and time.monotonic() - t_start > wall_budget:
+            exc = TimeoutError(f"SSE stream exceeded wall budget ({wall_budget:.0f}s)")
+            exc.streamed_chars = streamed
+            raise exc
+        # Keepalive/ping lines reset the socket timer but carry no tokens: judge stalls on tokens.
+        if token_stall > 0 and time.monotonic() - last_token > token_stall:
+            exc = TimeoutError(f"no tokens for {token_stall:.0f}s (stream alive but idle)")
+            exc.streamed_chars = streamed
+            raise exc
+        streamed += len(raw_line)
+        if streamed > max_chars:
+            raise RuntimeError(f"AI stream exceeded {max_chars} bytes")
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            chunk = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        model = model or str(chunk.get("model") or "")
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            usage = chunk["usage"]
+        for ch in chunk.get("choices") or []:
+            if ch.get("finish_reason"):
+                finish_reason = str(ch["finish_reason"])
+            delta = ch.get("delta") or {}
+            for key in ("reasoning_content", "reasoning"):
+                if isinstance(delta.get(key), str) and delta[key]:
+                    reasoning_parts.append(delta[key])
+                    last_token = time.monotonic()
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+                last_token = time.monotonic()
+    return {
+        "model": model,
+        "choices": [{
+            "finish_reason": finish_reason or "stop",
+            "message": {"role": "assistant", "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts)},
+        }],
+        "usage": usage,
+    }
+
+
 class CloudflareAIClient:
     """OpenAI-compatible Cloudflare Workers AI client with max-thinking & fallback."""
 
@@ -495,8 +590,9 @@ class CloudflareAIClient:
         ),
         default_thinking: str = "max",
         timeout: int = 120,
-        sse_wall_budget: float = 95.0,
+        sse_wall_budget: float = 0.0,
         max_retries: int = 2,
+        stall_timeout: float = DEFAULT_STALL_SECONDS,
         base_backoff: float = 1.5,
     ) -> None:
         self.credentials = credentials or load_cloudflare_credentials(creds_file)
@@ -504,7 +600,10 @@ class CloudflareAIClient:
         self.fallback_models = tuple(resolve_model_spec(m).model_id for m in fallback_models)
         self.default_thinking = default_thinking
         self.timeout = max(10, int(timeout))
-        self.sse_wall_budget = max(30.0, float(sse_wall_budget))
+        # 0 = no wall-clock cap: a streaming model may think as long as it keeps sending bytes.
+        self.sse_wall_budget = max(0.0, float(sse_wall_budget or 0.0))
+        # Abort only when the stream is silent this long (dead connection / hung server).
+        self.stall_timeout = max(30.0, float(stall_timeout))
         self.max_retries = max(1, int(max_retries))
         self.base_backoff = max(0.1, float(base_backoff))
         self.usage = UsageLedger()
@@ -542,53 +641,19 @@ class CloudflareAIClient:
             },
             method="POST",
         )
-        t_start = time.monotonic()
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        finish_reason = ""
-        usage: dict[str, Any] = {}
-        with urllib.request.urlopen(req, timeout=min(self.timeout, 40)) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "application/json" in ctype:
-                return json.loads(resp.read().decode("utf-8"))
-            for raw_line in resp:
-                if time.monotonic() - t_start > budget:
-                    raise TimeoutError(f"SSE stream exceeded wall budget ({budget:.0f}s)")
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-                    usage = chunk["usage"]
-                for ch in chunk.get("choices") or []:
-                    if ch.get("finish_reason"):
-                        finish_reason = str(ch["finish_reason"])
-                    delta = ch.get("delta") or {}
-                    if delta.get("reasoning_content"):
-                        reasoning_parts.append(str(delta["reasoning_content"]))
-                    if delta.get("reasoning"):
-                        reasoning_parts.append(str(delta["reasoning"]))
-                    if delta.get("content"):
-                        content_parts.append(str(delta["content"]))
-        return {
-            "choices": [
-                {
-                    "finish_reason": finish_reason or "stop",
-                    "message": {
-                        "role": "assistant",
-                        "content": "".join(content_parts),
-                        "reasoning_content": "".join(reasoning_parts),
-                    },
-                }
-            ],
-            "usage": usage,
-        }
+        with urllib.request.urlopen(req, timeout=self.stall_timeout) as resp:
+            return read_openai_stream(resp, wall_budget=budget, token_stall=self.stall_timeout)
+
+    def _record_failed_spend(self, spec: ModelSpec, effort: str | None, *, prompt_tokens: int,
+                             completion_tokens: int, elapsed: float, attempt: int, fallback: bool) -> None:
+        """Bill tokens of a call that produced no usable answer, so cost caps still see them."""
+        cost = (prompt_tokens / 1_000_000.0) * spec.price_per_m_in + (completion_tokens / 1_000_000.0) * spec.price_per_m_out
+        self.usage.record(AIResponse(
+            model=spec.model_id, reasoning_effort=effort, content="", finish_reason="failed",
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens, estimated_cost_usd=cost,
+            latency_seconds=elapsed, attempts=attempt, fallback_used=fallback,
+        ))
 
     def list_available_models(self, *, task: str = "Text Generation") -> list[dict[str, Any]]:
         """Query the live Cloudflare Workers AI catalog for available models."""
@@ -687,8 +752,10 @@ class CloudflareAIClient:
                     if not content.strip() and reasoning_content.strip():
                         # Thinking exhausted max_tokens before emitting final content:
                         # expand budget cleanly before retrying instead of repeating a starved call.
-                        if cur_max_tokens is not None and cur_max_tokens < 32768:
-                            cur_max_tokens = min(32768, cur_max_tokens * 2)
+                        if cur_max_tokens is not None and cur_max_tokens < MAX_OUTPUT_TOKENS:
+                            cur_max_tokens = min(MAX_OUTPUT_TOKENS, cur_max_tokens * 2)
+                        self._record_failed_spend(spec, effort, prompt_tokens=pt, completion_tokens=ct,
+                                                  elapsed=elapsed, attempt=attempt, fallback=chain_idx > 0)
                         raise RuntimeError(
                             f"Model {spec.model_id} produced empty content (finish_reason={finish_reason!r}, "
                             f"reasoning_chars={len(reasoning_content)}, next_max_tokens={cur_max_tokens})."
@@ -720,6 +787,13 @@ class CloudflareAIClient:
                         continue
                     break  # move to next fallback model
                 except (TimeoutError, socket.timeout) as exc:
+                    streamed = int(getattr(exc, "streamed_chars", 0) or 0)
+                    if streamed:
+                        # shortcut: ~4 chars/token estimate; the real count never arrives on a cut stream.
+                        self._record_failed_spend(
+                            spec, effort, prompt_tokens=len(json.dumps(messages)) // 4,
+                            completion_tokens=streamed // 4, elapsed=time.monotonic() - t0,
+                            attempt=attempt, fallback=chain_idx > 0)
                     last_error = redact_secrets(f"{spec.model_id} attempt {attempt}: {exc}")
                     break  # fail over immediately instead of re-stalling on a timed-out model
                 except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:

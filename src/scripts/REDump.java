@@ -166,8 +166,11 @@ public class REDump extends GhidraScript {
                 try { maxFuncs = Integer.parseInt(args[2]); } catch (NumberFormatException ignore) {}
             }
             List<String> targetFunctions = new ArrayList<>();
-            if (decompile && args.length > 3 && args[3] != null && !args[3].trim().isEmpty()) {
-                for (String tok : args[3].split(",")) {
+            // Windows analyzeHeadless.bat runs through cmd, which splits "a,b,c" into
+            // separate args: gather args[3..] so every target survives on all hosts.
+            for (int ai = 3; decompile && ai < args.length; ai++) {
+                if (args[ai] == null) continue;
+                for (String tok : args[ai].split(",")) {
                     String trimmed = tok.trim();
                     if (!trimmed.isEmpty()) targetFunctions.add(trimmed);
                 }
@@ -342,7 +345,10 @@ public class REDump extends GhidraScript {
 
     private Function resolveOrCreateTargetFunction(String target) {
         Function fn = resolveFunction(target);
-        if (fn != null) return fn;
+        if (fn != null) {
+            ensureFunctionBody(fn);
+            return fn;
+        }
         if (target == null || target.isEmpty()) return null;
 
         // Try suffix match for namespaced Go/C++/Rust symbols (e.g. main.check)
@@ -376,6 +382,20 @@ public class REDump extends GhidraScript {
             } catch (Throwable ignore) {}
         }
         return null;
+    }
+
+    // Under -noanalysis (selective mode) loader symbols give functions with no code:
+    // disassemble from the entry and grow the body so the decompiler sees real instructions.
+    private void ensureFunctionBody(Function fn) {
+        try {
+            Address entry = fn.getEntryPoint();
+            if (currentProgram.getListing().getInstructionAt(entry) != null
+                    && fn.getBody().getNumAddresses() > 1) return;
+            MemoryBlock blk = currentProgram.getMemory().getBlock(entry);
+            if (blk == null || !blk.isExecute()) return;
+            new DisassembleCommand(entry, null, true).applyTo(currentProgram, monitor);
+            ghidra.app.cmd.function.CreateFunctionCmd.fixupFunctionBody(currentProgram, fn, monitor);
+        } catch (Throwable ignore) {}
     }
 
     private DataType ensureJniEnvPtrType() {

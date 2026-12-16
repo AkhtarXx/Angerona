@@ -14,7 +14,11 @@ All logging goes to stderr; stdout carries only JSON-RPC messages.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
+from pathlib import Path
+import subprocess
 import os
 import sys
 import time
@@ -56,8 +60,50 @@ _READ_ONLY_TOOLS = {
     "list_strings", "list_imports", "list_exports", "list_symbols",
     "get_xrefs", "search", "bindiff_match", "verify_understanding",
     "verify_reconstruction", "verify_claims", "verify_capabilities",
+    # Static lanes: parse/unpack/lift the target, never execute it.
+    "triage_target", "detect_compiler", "unpack_target", "go_summary", "dotnet_unpack",
+    "pyinstaller_extract", "pyc_decompile", "flutter_inspect", "obfuscation_triage",
+    # Investigation memory (writes only to the lane journal, never to the target).
+    "record_unknown", "list_unknowns", "resolve_unknown",
+    "read_bytes", "android_audit", "list_lane_files", "read_text",
 }
 _WRITE_TOOLS = {"detonate_sample"}  # runs a sample (dynamic); gated behind allow-write
+
+
+# tool name -> (CLI subcommand, takes --out, description). Each runs the same code path as the
+# CLI in a child process, so agents and humans get identical results.
+_STATIC_LANES: dict[str, tuple[str, bool, str]] = {
+    "triage_target": ("hardened-triage", False,
+        "First call on any target. Format, architecture, language/runtime (C/C++/Rust/Go/.NET/"
+        "Dart/Python...), compiler, stripped state, packing/obfuscation signals and which lane to use."),
+    "detect_compiler": ("compiler-detect", False,
+        "Compiler/toolchain personality, packer and obfuscator signatures, stripped state."),
+    "unpack_target": ("analyze-any", True,
+        "Recursively unpack containers (APK/ZIP, CAB SFX, PyInstaller, .NET single-file, custom zlib "
+        "installer overlays). Returns carved child paths you can pass back as `binary`."),
+    "go_summary": ("go-summary", True,
+        "Go binaries: user vs runtime functions from .gopclntab, crypto/string constants, and the "
+        "best addresses to decompile first."),
+    "dotnet_unpack": ("dotnet-unpack", True,
+        ".NET: unpack single-file bundles, read ECMA-335 metadata (types, methods, #US strings); "
+        "C# bodies when ilspycmd is installed."),
+    "pyinstaller_extract": ("pyinstaller-extract", True,
+        "PyInstaller: extract the archive and PYZ into .pyc files (pass them to pyc_decompile)."),
+    "pyc_decompile": ("pyc-decompile", True,
+        "Python .pyc (3.7-3.13): lift bytecode to readable Python without executing it."),
+    "flutter_inspect": ("flutter-inspect", True,
+        "Flutter/Dart AOT (libapp.so / APK): snapshot version, package names, Dart class/function hints."),
+    "android_audit": ("android-audit", True,
+        "APK: apktool + JADX + signature + JNI/native triage; writes decompiled Java/Smali and native C "
+        "under the lane folder. Then use list_lane_files / read_text to read the sources."),
+}
+
+
+def _lane_root(binary: Path) -> Path:
+    from ..config import state_home
+
+    digest = hashlib.sha256(str(binary).encode("utf-8")).hexdigest()[:16]
+    return state_home() / "lanes" / digest
 
 
 def _tool_authorized(name: str) -> bool:
@@ -89,6 +135,7 @@ class GhidraMCPServer:
         self.default_binary = default_binary
         self.tools: dict[str, tuple[dict, Callable[[dict], str]]] = {}
         self.tool_output_governor = ToolOutputGovernor.from_env()
+        self._call_counts: dict[str, int] = {}
         self.observability = child_observer_from_env("mcp.ghidra")
         self._register_tools()
 
@@ -321,10 +368,245 @@ class GhidraMCPServer:
                                               "(strings.txt etc.); defaults to the workspace code/ dir."}}},
             self.t_verify_capabilities)
 
+        for lane, (_cmd, _out, desc) in _STATIC_LANES.items():
+            self._add(lane, desc, {"type": "object", "properties": {**b}},
+                      lambda args, _lane=lane: self.t_static_lane(_lane, args))
+        self._add(
+            "record_unknown",
+            "Record an open question you cannot answer yet (what, where, next step, evidence ids). "
+            "Every final report must list remaining unknowns instead of guessing.",
+            {"type": "object", "properties": {"question": {"type": "string"}, "where": {"type": "string"},
+             "next_step": {"type": "string"}, "evidence": {"type": "array", "items": {"type": "string"}}},
+             "required": ["question"]},
+            self.t_record_unknown)
+        self._add(
+            "resolve_unknown",
+            "Close an unknown as answered / partial / unresolvable, citing evidence ids.",
+            {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"},
+             "answer": {"type": "string"}, "evidence": {"type": "array", "items": {"type": "string"}}},
+             "required": ["id"]},
+            self.t_resolve_unknown)
+        self._add("list_unknowns", "List recorded unknowns (optionally by status).",
+                  {"type": "object", "properties": {"status": {"type": "string"}}}, self.t_list_unknowns)
+        self._add(
+            "read_bytes",
+            "Read bytes from the target or a declared companion file (static; nothing is run). Give "
+            "`address` (virtual address in a PE/ELF) or `offset` (raw file offset; use for data files "
+            "such as bytecode or configs). `as`: hex (default), c_string, go_string (Go {ptr,len} "
+            "header at the address), u32/u64 arrays.",
+            {"type": "object", "properties": {**b, "address": {"type": "string", "description": "0xVA"},
+             "offset": {"type": "string", "description": "raw file offset, e.g. 0 or 0x40"},
+             "length": {"type": "integer", "description": "bytes to read (max 65536)"},
+             "as": {"type": "string"}}},
+            self.t_read_bytes)
+        self._add(
+            "list_lane_files",
+            "List files produced for this target by unpack_target / android_audit / other lanes "
+            "(decompiled Java, Smali, native C, carved members). Optional glob such as **/*.java.",
+            {"type": "object", "properties": {"pattern": {"type": "string"}, "limit": {"type": "integer"}}},
+            self.t_list_lane_files)
+        self._add(
+            "read_text",
+            "Read a text file produced by a lane (path from list_lane_files) by line range.",
+            {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"},
+             "max_lines": {"type": "integer"}}, "required": ["path"]},
+            self.t_read_text)
+        self._add(
+            "obfuscation_triage",
+            "Rank analyzed functions by obfuscation: control-flow flattening, MBA, VM dispatchers "
+            "(including single-step VMs whose dispatch loop is in a caller), opaque predicates. "
+            "Run after ghidra_analyze; decompile the top hits first.",
+            {"type": "object", "properties": {**b, "limit": {"type": "integer"}}},
+            self.t_obfuscation_triage)
+
     def _add(self, name: str, description: str, schema: dict, handler: Callable[[dict], str]) -> None:
         self.tools[name] = ({"name": name, "description": description, "inputSchema": schema}, handler)
 
+
+    # ------------------------------------------------------ evidence + anti-loop
+    def _journal(self) -> Path:
+        pinned = os.environ.get("ANGERONA_TARGET_BINARY") or self.default_binary
+        root = _lane_root(Path(pinned).expanduser().resolve()) if pinned else _lane_root(Path("_unpinned"))
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _evidence_header(self, name: str, arguments: dict, text: str) -> str:
+        """Give every result a stable evidence id and flag repeated identical calls.
+
+        Findings must cite these ids; a repeated call means the agent is looping and
+        should change approach (anti-loop rule, enforced here, not by prompt).
+        """
+        key = hashlib.sha256(json.dumps([name, arguments], sort_keys=True, default=str).encode()).hexdigest()
+        eid = "E-" + hashlib.sha256((key + text).encode("utf-8", "replace")).hexdigest()[:12]
+        self._call_counts[key] = self._call_counts.get(key, 0) + 1
+        try:
+            with (self._journal() / "evidence.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"evidence_id": eid, "tool": name, "args": arguments,
+                                     "chars": len(text), "at": time.time()}, default=str) + "\n")
+        except OSError:
+            pass
+        head = f"[evidence_id: {eid}]"
+        if self._call_counts[key] >= 2:
+            head += (f" [repeat #{self._call_counts[key]}: identical call already answered; "
+                     "change approach (other tool, other function, or dynamic evidence)]")
+        return head
+
+    def _unknowns_path(self) -> Path:
+        return self._journal() / "unknowns.json"
+
+    def _load_unknowns(self) -> list[dict]:
+        try:
+            return json.loads(self._unknowns_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+
+    def t_record_unknown(self, args: dict) -> str:
+        rows = self._load_unknowns()
+        question = str(args.get("question") or "").strip()[:500]
+        if not question:
+            raise EngineError("question is required")
+        row = {"id": f"U-{len(rows) + 1:03d}", "question": question, "status": "open",
+               "where": str(args.get("where") or "")[:200], "next_step": str(args.get("next_step") or "")[:300],
+               "evidence": [str(e)[:20] for e in (args.get("evidence") or [])][:20], "answer": ""}
+        rows.append(row)
+        self._unknowns_path().write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        return json.dumps(row)
+
+    def t_resolve_unknown(self, args: dict) -> str:
+        rows = self._load_unknowns()
+        for row in rows:
+            if row["id"] == args.get("id"):
+                status = str(args.get("status") or "answered")
+                if status not in ("answered", "partial", "unresolvable"):
+                    raise EngineError("status must be answered, partial or unresolvable")
+                row.update(status=status, answer=str(args.get("answer") or "")[:1500],
+                           evidence=row["evidence"] + [str(e)[:20] for e in (args.get("evidence") or [])][:20])
+                self._unknowns_path().write_text(json.dumps(rows, indent=2), encoding="utf-8")
+                return json.dumps(row)
+        raise EngineError(f"unknown id {args.get('id')!r}")
+
+    def t_list_unknowns(self, args: dict) -> str:
+        rows = self._load_unknowns()
+        status = args.get("status")
+        return json.dumps([r for r in rows if not status or r["status"] == status], indent=2)
+
     # ------------------------------------------------------------- tool handlers
+
+    def _scoped_binary(self, args: dict) -> Path:
+        """The pinned target, or a file carved from it by unpack_target."""
+        path = Path(self._binary(args)).expanduser().resolve()
+        if not path.is_file():
+            raise EngineError(f"binary not found: {path}")
+        pinned = os.environ.get("ANGERONA_TARGET_BINARY") or self.default_binary
+        if os.environ.get("ANGERONA_REQUIRE_TARGET_BINARY") == "1" and pinned:
+            root = Path(pinned).expanduser().resolve()
+            # Companion inputs the user named explicitly (bytecode, configs, encrypted blobs).
+            companions = {Path(p).expanduser().resolve()
+                          for p in os.environ.get("ANGERONA_TARGET_COMPANIONS", "").split(os.pathsep) if p.strip()}
+            if path != root and path not in companions and _lane_root(root) not in path.parents:
+                raise EngineError("binary is outside the pinned target, its declared companions "
+                                  "(ANGERONA_TARGET_COMPANIONS) and its unpacked children")
+        return path
+
+    def t_static_lane(self, lane: str, args: dict) -> str:
+        cmd, takes_out, _ = _STATIC_LANES[lane]
+        path = self._scoped_binary(args)
+        pinned = os.environ.get("ANGERONA_TARGET_BINARY") or self.default_binary or str(path)
+        argv = [sys.executable, "-m", "src", cmd, str(path), "--json"]
+        if cmd == "analyze-any":
+            argv.append("--recursive")
+        if takes_out:
+            out = _lane_root(Path(pinned).expanduser().resolve()) / f"{lane}-{path.name}"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if cmd == "android-audit":  # its output flag differs; include native triage (static)
+                argv += ["--export-source", str(out), "--allow-native-triage"]
+            else:
+                argv += ["--out", str(out)]
+        repo = Path(__file__).resolve().parents[2]
+        proc = subprocess.run(argv, cwd=repo, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=float(os.environ.get("ANGERONA_LANE_TIMEOUT", "3600")))
+        text = proc.stdout.strip() or proc.stderr.strip()[-4000:]
+        if proc.returncode not in (0, 1, 3) and not proc.stdout.strip():
+            raise EngineError(f"{cmd} failed (rc={proc.returncode}): {text[-2000:]}")
+        return text
+
+    def t_read_bytes(self, args: dict) -> str:
+        from ..analysis.va_read import go_string_at, read_va
+
+        path = self._scoped_binary(args)
+        data = path.read_bytes()
+        mode = str(args.get("as") or "hex")
+        length = _safe_int(args.get("length"), 64, 1, 65536)
+        try:
+            if args.get("offset") is not None:  # raw file offset: data files, overlays, headers
+                off = int(str(args.get("offset")), 0)
+                if not 0 <= off < len(data):
+                    raise ValueError(f"offset {off:#x} outside file of {len(data)} bytes")
+                raw, where = data[off:off + length], {"offset": hex(off), "file_size": len(data)}
+            else:
+                va = int(str(args.get("address")), 0)
+                if mode == "go_string":
+                    return json.dumps({"address": hex(va), "go_string": go_string_at(data, va)})
+                raw, where = read_va(data, va, length), {"address": hex(va)}
+        except (ValueError, TypeError) as exc:
+            raise EngineError(f"{exc} (pass address=0xVA, or offset=N for a raw file offset)") from exc
+        out: dict = {**where, "length": len(raw)}
+        if mode == "c_string":
+            out["c_string"] = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+        elif mode in ("u32", "u64"):
+            size = 4 if mode == "u32" else 8
+            out[mode] = [hex(int.from_bytes(raw[i:i + size], "little")) for i in range(0, len(raw) - size + 1, size)]
+        else:
+            out["hex"] = raw.hex()
+        return json.dumps(out)
+
+    def _lane_dir(self) -> Path:
+        pinned = os.environ.get("ANGERONA_TARGET_BINARY") or self.default_binary
+        if not pinned:
+            raise EngineError("no pinned target: start the server with --binary")
+        return _lane_root(Path(pinned).expanduser().resolve())
+
+    def t_list_lane_files(self, args: dict) -> str:
+        root = self._lane_dir()
+        pattern = str(args.get("pattern") or "**/*")
+        limit = _safe_int(args.get("limit"), 200, 1, 5000)
+        files = sorted(p for p in root.glob(pattern) if p.is_file()) if root.exists() else []
+        rows = [{"path": str(p), "bytes": p.stat().st_size} for p in files[:limit]]
+        return json.dumps({"lane_root": str(root), "total": len(files), "files": rows}, indent=1)
+
+    def t_read_text(self, args: dict) -> str:
+        root = self._lane_dir().resolve()
+        path = Path(str(args.get("path") or "")).expanduser().resolve()
+        if root not in path.parents or not path.is_file():
+            raise EngineError("path must be a file under this target's lane folder (see list_lane_files)")
+        start = _safe_int(args.get("start_line"), 1, 1, 10_000_000)
+        count = _safe_int(args.get("max_lines"), 400, 1, 4000)
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        chunk = lines[start - 1:start - 1 + count]
+        body = "\n".join(f"{start + i:6d}  {line}" for i, line in enumerate(chunk))
+        return json.dumps({"path": str(path), "total_lines": len(lines), "start_line": start}) + "\n" + body
+
+    def t_obfuscation_triage(self, args: dict) -> str:
+        from ..analysis.hardened_deobf import almond_obfuscation_triage, interprocedural_vm_dispatchers
+
+        data = self.engine.analyze(self._binary(args), decompile=True, max_functions=0)
+        funcs = [f for f in data.get("functions", []) if f.get("decompiled")]
+        vm_steps = interprocedural_vm_dispatchers(funcs)
+        rows = []
+        for fn in funcs:
+            r = almond_obfuscation_triage(disasm=fn.get("disassembly") or "", decompiled=fn["decompiled"])
+            techniques = list(r.techniques_suspected)
+            if fn.get("name") in vm_steps and "virtualization_obfuscation" not in techniques:
+                techniques.append("virtualization_obfuscation")
+            if techniques:
+                rows.append({"name": fn.get("name"), "entry": fn.get("entry"), "techniques": techniques,
+                             "cff_score": round(r.cff_score, 3), "mba_density": round(r.mba_density, 3),
+                             "indirect_jumps": r.indirect_jump_count,
+                             "vm_loop_in": vm_steps.get(fn.get("name"), "")})
+        rows.sort(key=lambda x: (-len(x["techniques"]), -x["cff_score"], -x["mba_density"]))
+        limit = _safe_int(args.get("limit"), 40, 1, 500)
+        return json.dumps({"functions_decompiled": len(funcs), "obfuscated": len(rows),
+                           "interprocedural_vm": vm_steps, "top": rows[:limit]}, indent=2)
 
     def t_status(self, args: dict) -> str:
         return json.dumps(self.engine.status(), indent=2)
@@ -443,13 +725,40 @@ class GhidraMCPServer:
                 for f in funcs[offset:offset + limit]]
         return json.dumps({"total": len(funcs), "offset": offset, "returned": len(view), "functions": view}, indent=2)
 
+    def _function(self, binary: str, name: str) -> dict:
+        """Decompile one function, by name or 0xADDR.
+
+        Prefer the selective path (import without whole-binary auto-analysis, then create and
+        decompile just this function): on large Go/Rust targets the full pass can take hours.
+        Names are mapped to addresses from the cached metadata; fall back to the full path.
+        """
+        addr = name if re.fullmatch(r"(0x)?[0-9a-fA-F]{4,}", name.strip()) else ""
+        if not addr:
+            try:
+                for f in self.engine.load_meta(binary).get("functions", []):
+                    if f.get("name") == name:
+                        addr = "0x" + str(f.get("entry") or "").lower().removeprefix("0x")
+                        break
+            except Exception:  # noqa: BLE001  no metadata yet: use the full path below
+                addr = ""
+        if addr:
+            try:
+                data = self.engine.analyze(binary, decompile=True, target_functions=[addr])
+                want = addr.lower().removeprefix("0x").lstrip("0")
+                for f in data.get("functions", []):
+                    if f.get("decompiled") and str(f.get("entry") or "").lower().lstrip("0") == want:
+                        return f
+            except EngineError:
+                pass
+        return self.engine.decompile_function(binary, name)
+
     def t_decompile(self, args: dict) -> str:
-        fn = self.engine.decompile_function(self._binary(args), args["name"])
+        fn = dict(self._function(self._binary(args), args["name"]))
         fn.pop("disassembly", None)  # keep decompile output focused; use disassemble_function for asm
         return json.dumps(fn, indent=2)
 
     def t_disassemble(self, args: dict) -> str:
-        fn = self.engine.decompile_function(self._binary(args), args["name"])
+        fn = self._function(self._binary(args), args["name"])
         return json.dumps({
             "name": fn.get("name"), "entry": fn.get("entry"), "signature": fn.get("signature"),
             "disassembly": fn.get("disassembly", []),
@@ -707,7 +1016,8 @@ class GhidraMCPServer:
             _, handler = self.tools[name]
             try:
                 text = handler(arguments)
-                return self._tool_result(mid, name, text, is_error=False)
+                return self._tool_result(mid, name, text, is_error=False,
+                                         evidence=self._evidence_header(name, arguments, text))
             except EngineError as exc:
                 # #2 (critique R1): error paths must ALSO carry the untrusted-data
                 # envelope so a crafted binary cannot inject instructions via an
@@ -723,15 +1033,20 @@ class GhidraMCPServer:
             return self._error(mid, -32601, f"method not found: {method}")
         return None
 
-    def _tool_result(self, mid: Any, name: str, text: str, *, is_error: bool) -> dict:
+    def _tool_result(self, mid: Any, name: str, text: str, *, is_error: bool, evidence: str = "") -> dict:
         decision = self.tool_output_governor.process(
             name,
             text,
             request_id=mid,
             is_error=is_error,
         )
+        # The evidence id rides in its own content item: the tool output (and any offloaded
+        # artifact) stays byte-exact and machine-parseable.
+        content = [{"type": "text", "text": mark_untrusted(decision.text)}]
+        if evidence:
+            content.append({"type": "text", "text": evidence})
         return self._result(mid, {
-            "content": [{"type": "text", "text": mark_untrusted(decision.text)}],
+            "content": content,
             "isError": decision.is_error,
         })
 
