@@ -185,7 +185,9 @@ def find_ghidra_install() -> Path | None:
 def find_java_home() -> str | None:
     """Locate a JDK 21+ for Ghidra (JAVA_HOME env or common JVM dirs)."""
     env = os.environ.get("JAVA_HOME")
-    if env and _has_java_exe(Path(env)):
+    env_ok = bool(env and _has_java_exe(Path(env)))
+    # A JAVA_HOME older than 21 must not hide a JDK 21+ installed next to it.
+    if env_ok and (_java_major_version(env) or 0) >= 21:
         return env
     search_dirs = ["/usr/lib/jvm", "/Library/Java/JavaVirtualMachines", "/opt/java"]
     if platform.system() == "Windows":
@@ -199,12 +201,11 @@ def find_java_home() -> str | None:
         if not b.exists():
             continue
         for cand in sorted(b.glob("*"), reverse=True):
-            if _has_java_exe(cand):
-                return str(cand)
-            mac_home = cand / "Contents" / "Home"
-            if _has_java_exe(mac_home):
-                return str(mac_home)
-    return None
+            for home in (cand, cand / "Contents" / "Home"):
+                if _has_java_exe(home) and (_java_major_version(str(home)) or 0) >= 21:
+                    return str(home)
+    # No JDK 21+ anywhere: return the old one so ghidra_ready() can name its version.
+    return env if env_ok else None
 
 
 # ---------------------------------------------------------------- IDA discovery

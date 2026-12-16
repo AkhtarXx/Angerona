@@ -158,7 +158,7 @@ def _add_audit_budget_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--audit-wall-timeout", type=float, default=None,
-        help="Whole-audit wall-clock deadline in seconds (default: 21600; 0 disables).",
+        help="Whole-audit wall-clock deadline in seconds (default: 0 = no limit).",
     )
     p.add_argument(
         "--max-agent-tokens", type=int, default=None,
@@ -1245,7 +1245,7 @@ def _cmd_analyze_any(ns) -> int:
     import tempfile
     import zipfile
 
-    from .analysis.archive_router import inspect_embedded_cab, route as archive_route
+    from .analysis.archive_router import inspect_embedded_cab, pe_overlay_offset, route as archive_route
     from .analysis.blob_fingerprint import fingerprint as blob_fingerprint
     from .analysis.dotnet_singlefile import (
         detect_dotnet_singlefile,
@@ -1325,11 +1325,14 @@ def _cmd_analyze_any(ns) -> int:
 
     # ---- L1: unpack / unwrap / de-blob ----
     route_children: list[dict] = []
+    overlay_start = pe_overlay_offset(raw_bytes) if profile.family == "pe" else None
+    # A large overlay (custom installer payload) is worth a carve; Authenticode blobs are small.
+    has_big_overlay = overlay_start is not None and len(raw_bytes) - overlay_start >= 64 * 1024
     should_route_archive = bool(
-        (profile.container or is_cab_sfx) and ns.recursive
+        (profile.container or is_cab_sfx or has_big_overlay) and ns.recursive
     )
     if should_route_archive:
-        verdict = archive_route(binary)
+        verdict = archive_route(binary, out_dir=getattr(ns, "out", None))
         layering["l1_unpack"] = {
             "children": [
                 {"name": c.name, "family": c.profile.family,
@@ -1674,6 +1677,10 @@ def _resolve_resume_workspace(ns) -> tuple["RunWorkspace" | None, dict | None]:
 def _cmd_full_re(ns) -> int:
     from pathlib import Path
     from .workspace import RunWorkspace
+    _profile_error = _apply_ai_profile_to_agents(ns)
+    if _profile_error:
+        print(f"error: {_profile_error}", file=sys.stderr)
+        return 2
 
     if os.name == "nt":
         message = "full-re requires a Linux runtime; run it under WSL or on Linux"
@@ -2491,6 +2498,10 @@ def pick_reviewer(analyst: str, explicit: str | None, allow_shell: bool,
 
 def _cmd_run(ns) -> int:
     from .agents.orchestrator import Orchestrator
+    _profile_error = _apply_ai_profile_to_agents(ns)
+    if _profile_error:
+        print(f"error: {_profile_error}", file=sys.stderr)
+        return 2
     if getattr(ns, "resume_workspace", None):
         ns.workspace = ns.resume_workspace
         return _cmd_audit_resume(ns)
@@ -2519,9 +2530,20 @@ def _cmd_run(ns) -> int:
     if not boot.ok:
         print(boot.format(), file=sys.stderr)
         return 1
-    reviewer, note = pick_reviewer(ns.agent, None, allow_shell=True)
+    if getattr(ns, "ai_profile", None):
+        # The profile names the user's chosen mind; do not silently review with another vendor.
+        reviewer, note = ns.agent, f"reviewer={ns.agent} (from --ai-profile {ns.ai_profile})"
+    else:
+        reviewer, note = pick_reviewer(ns.agent, None, allow_shell=True)
     if note:
         print(f"[angerona] {note}", file=sys.stderr)
+    if os.name == "nt" and not getattr(ns, "resume_workspace", None):
+        # The agent runtime fences workers with Linux-only primitives (pass_fds, prctl,
+        # AF_UNIX); fail after cheap input checks, before the long export.
+        print("error: `run` requires a Linux runtime for its agent sandbox; run it under WSL "
+              "or on Linux (deterministic commands like analyze, reconstruct and android-audit "
+              "work on Windows)", file=sys.stderr)
+        return 2
     orch = Orchestrator(load_config(engine))
     try:
         res = orch.swarm_run(
@@ -2595,8 +2617,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rounds", type=int, default=2, help="Max iteration rounds (supervisor and per-worker).")
     s.add_argument("--parallel", type=int, default=3, help="Max worker agents running concurrently.")
     s.add_argument("--no-pre-analyze", action="store_true")
-    s.add_argument("--idle-timeout", type=float, default=300.0)
-    s.add_argument("--wall-timeout", type=float, default=1800.0)
+    s.add_argument("--idle-timeout", type=float, default=600.0)
+    s.add_argument("--wall-timeout", type=float, default=0.0,
+                   help="Per-agent wall clock in seconds (default 0 = no limit; --idle-timeout catches stalls).")
     s.add_argument("--k-candidates", type=int, default=1,
                    help="Part 18 P4: run the analyst K times per round and keep the "
                          "best-scoring report (trajectory search). >1 costs more calls.")
@@ -2623,6 +2646,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Disable the strict verify gate. By default the binary reality-anchor "
                          "runs every round and treats missing/weak evidence as NEEDS_WORK.")
     _add_audit_budget_args(s)
+    s.add_argument("--companion", action="append", default=None,
+                   help="Data file the target needs (bytecode, config, encrypted blob); agents may read it. Repeatable.")
+    s.add_argument("--ai-profile", default=None,
+                   help="AI profile from `angerona ai list` (claude-cli / codex-cli / cloudflare / openai-compatible).")
     s.set_defaults(func=_cmd_run)
 
     s = sub.add_parser("status", help="Show IDA + Ghidra engine status.")
@@ -2981,8 +3008,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--rounds", type=int, default=2)
     s.add_argument("--parallel", type=int, default=3)
-    s.add_argument("--idle-timeout", type=float, default=300.0)
-    s.add_argument("--wall-timeout", type=float, default=1800.0)
+    s.add_argument("--idle-timeout", type=float, default=600.0)
+    s.add_argument("--wall-timeout", type=float, default=0.0,
+                   help="Per-agent wall clock in seconds (default 0 = no limit; --idle-timeout catches stalls).")
     s.add_argument("--k-candidates", type=int, default=1)
     s.add_argument("--adversarial-review", action="store_true")
     s.add_argument("--topo-strategy", choices=["auto", "fixed"], default="auto")
@@ -2994,6 +3022,10 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=["UNKNOWN", "LOW", "MEDIUM", "HIGH"])
     s.add_argument("--no-strict-verify", action="store_true")
     _add_audit_budget_args(s)
+    s.add_argument("--companion", action="append", default=None,
+                   help="Data file the target needs (bytecode, config, encrypted blob); agents may read it. Repeatable.")
+    s.add_argument("--ai-profile", default=None,
+                   help="AI profile from `angerona ai list` (claude-cli / codex-cli / cloudflare / openai-compatible).")
     s.set_defaults(func=_cmd_full_re)
 
     s = sub.add_parser("backend-select",
@@ -3241,6 +3273,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-ddpf", action="store_true",
                    help="Disable CoDe-R Dynamic Dual-Path Fallback on compile failures.")
     s.add_argument("--json", action="store_true", help="Emit machine-readable JSON result.")
+    s.add_argument("--parallel-functions", type=int, default=4,
+                   help="Reconstruct up to N functions at once when their callees are done (default 4; 1 = serial).")
+    s.add_argument("--ai-profile", default=None,
+                   help="AI profile from `angerona ai list` (claude-cli / codex-cli / cloudflare / openai-compatible).")
     s.set_defaults(func=_cmd_reconstruct)
 
     s = sub.add_parser("cf-models",
@@ -3332,6 +3368,43 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=_cmd_go_summary)
 
     s = sub.add_parser(
+        "ai",
+        help="Bring your own AI: Claude/Codex subscriptions, Cloudflare, or any OpenAI-compatible API.",
+    )
+    ai_sub = s.add_subparsers(dest="ai_cmd", required=True)
+    a = ai_sub.add_parser("presets", help="List built-in OpenAI-compatible provider presets.")
+    a.set_defaults(func=_cmd_ai)
+    a = ai_sub.add_parser("list", help="List saved AI profiles (no secrets are stored).")
+    a.set_defaults(func=_cmd_ai)
+    a = ai_sub.add_parser("add", help="Add or replace an AI profile.")
+    a.add_argument("name")
+    a.add_argument("--kind", choices=["cloudflare", "openai-compatible", "claude-cli", "codex-cli"])
+    a.add_argument("--preset", default=None, help="OpenAI-compatible preset (see `ai presets`); implies --kind openai-compatible.")
+    a.add_argument("--model", default="", help="Model id (claude-cli/codex-cli: optional alias such as opus).")
+    a.add_argument("--effort", default="max", help="Reasoning effort, e.g. max / xhigh / high.")
+    a.add_argument("--base-url", default="", help="OpenAI-compatible base URL ending in /v1 (or as documented).")
+    a.add_argument("--api-key-env", default="", help="NAME of the env var holding the API key (never the key itself).")
+    a.add_argument("--creds-file", default="", help="Cloudflare credentials file path.")
+    a.add_argument("--effort-style", choices=["top", "openrouter", "none"], default=None)
+    a.add_argument("--reviewer-model", default="")
+    a.add_argument("--repair-model", default="")
+    a.add_argument("--stall-seconds", type=int, default=600,
+                   help="Abandon an AI call only after this many seconds with no output (default 600).")
+    a.add_argument("--wall-seconds", type=int, default=0,
+                   help="Hard wall clock per AI call; 0 (default) lets max-effort reasoning finish.")
+    a.add_argument("--use", action="store_true", help="Make this the active profile.")
+    a.set_defaults(func=_cmd_ai)
+    a = ai_sub.add_parser("use", help="Set the active AI profile.")
+    a.add_argument("name")
+    a.set_defaults(func=_cmd_ai)
+    a = ai_sub.add_parser("remove", help="Delete an AI profile.")
+    a.add_argument("name")
+    a.set_defaults(func=_cmd_ai)
+    a = ai_sub.add_parser("test", help="Send one small real request through a profile.")
+    a.add_argument("name", nargs="?", default=None)
+    a.set_defaults(func=_cmd_ai)
+
+    s = sub.add_parser(
         "flutter-inspect",
         help="Inspect a Flutter APK or Dart AOT libapp.so snapshot (wires to src.analysis.flutter_dart_aot).",
     )
@@ -3390,12 +3463,28 @@ def _cmd_reconstruct(ns) -> int:
         symbolic_seeds=not ns.no_symbolic_seeds,
         two_phase_skin=ns.two_phase_skin,
         ddpf_fallback=not ns.no_ddpf,
+        parallel_functions=max(1, int(getattr(ns, "parallel_functions", 4) or 1)),
     )
     def _progress(msg: str) -> None:
         if not ns.json:
             print(msg, flush=True)
 
-    result = reconstruct_binary(ns.binary, rcfg, progress_cb=_progress)
+    ai_client = None
+    if getattr(ns, "ai_profile", None):
+        from .agents.ai_profiles import build_chat_provider, get_profile
+
+        try:
+            profile = get_profile(ns.ai_profile)
+            ai_client = build_chat_provider(profile)
+        except (ValueError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        # One mind for every role unless the profile names separate reviewer/repair models.
+        rcfg.primary_model = profile.model or profile.kind
+        rcfg.reviewer_model = profile.reviewer_model or rcfg.primary_model
+        rcfg.repair_model = profile.repair_model or rcfg.primary_model
+        rcfg.thinking = profile.effort or rcfg.thinking
+    result = reconstruct_binary(ns.binary, rcfg, ai_client=ai_client, progress_cb=_progress)
     if ns.json:
         print(json.dumps(result.as_dict(), indent=2))
     else:
@@ -3722,6 +3811,117 @@ def _cmd_pyc_decompile(ns) -> int:
             print(result.get("pseudocode", ""), end="")
     return 0 if result.get("ok") else 1
 
+
+
+def _apply_ai_profile_to_agents(ns) -> str | None:
+    """Map ``--ai-profile`` onto the agent harness (claude/codex), model and effort.
+
+    Tool-using supervisor/worker agents need a CLI harness; API-only profiles
+    (cloudflare / openai-compatible) drive single-call stages such as `reconstruct`.
+    Returns an error message, or None.
+    """
+    companions = [str(Path(p).expanduser().resolve()) for p in (getattr(ns, "companion", None) or [])]
+    missing = [p for p in companions if not Path(p).is_file()]
+    if missing:
+        return f"companion file not found: {missing[0]}"
+    if companions:
+        os.environ["ANGERONA_TARGET_COMPANIONS"] = os.pathsep.join(companions)
+    name = getattr(ns, "ai_profile", None)
+    if not name:
+        return None
+    from .agents.ai_profiles import get_profile
+
+    try:
+        profile = get_profile(name)
+    except ValueError as exc:
+        return str(exc)
+    if profile.kind not in ("claude-cli", "codex-cli"):
+        return (f"profile {profile.name!r} is {profile.kind}: agents need a tool-using harness, so use a "
+                "claude-cli or codex-cli profile here (API profiles work with `reconstruct --ai-profile`)")
+    agent = "claude" if profile.kind == "claude-cli" else "codex"
+    ns.agent = [agent] if isinstance(getattr(ns, "agent", None), list) else agent
+    if profile.model and hasattr(ns, "model"):
+        ns.model = profile.model
+    if profile.effort:
+        os.environ["ANGERONA_AGENT_EFFORT"] = profile.effort
+    return None
+
+
+def _cmd_ai(ns) -> int:
+    from .agents import ai_profiles as ap
+
+    cmd = ns.ai_cmd
+    if cmd == "presets":
+        for name, row in ap.PRESETS.items():
+            print(f"{name:<11} {row['base_url']:<58} key={row['api_key_env'] or '-':<20} effort={row['effort_style']}")
+        return 0
+    store = ap.load_store()
+    if cmd == "list":
+        if not store["profiles"]:
+            print("no AI profiles yet: angerona ai add <name> --kind ... (see --help)")
+        for name, row in sorted(store["profiles"].items()):
+            mark = "*" if name == store["active"] else " "
+            where = row.get("base_url") or row.get("creds_file") or ""
+            print(f"{mark} {name:<16} {row['kind']:<18} model={row['model'] or '(default)'} "
+                  f"effort={row['effort']} {where}")
+        return 0
+    if cmd == "add":
+        kind = ns.kind or ("openai-compatible" if ns.preset else None)
+        if kind is None:
+            print("error: pass --kind or --preset", file=sys.stderr)
+            return 2
+        preset = ap.PRESETS.get(ns.preset or "", {})
+        if ns.preset and not preset:
+            print(f"error: unknown preset {ns.preset!r}; see `angerona ai presets`", file=sys.stderr)
+            return 2
+        profile = ap.AIProfile(
+            name=ns.name, kind=kind, model=ns.model, effort=ns.effort,
+            base_url=ns.base_url or preset.get("base_url", ""),
+            api_key_env=ns.api_key_env or preset.get("api_key_env", ""),
+            creds_file=str(Path(ns.creds_file).expanduser().resolve()) if ns.creds_file else "",
+            reviewer_model=ns.reviewer_model, repair_model=ns.repair_model,
+            effort_style=ns.effort_style or preset.get("effort_style", "top"),
+            stall_seconds=ns.stall_seconds, wall_seconds=ns.wall_seconds,
+        )
+        try:
+            ap.add_profile(profile, make_active=ns.use)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"saved AI profile {profile.name!r} ({profile.kind}) -> {ap.profiles_path()}")
+        return 0
+    if cmd in ("use", "remove"):
+        if ns.name not in store["profiles"]:
+            print(f"error: unknown profile {ns.name!r}", file=sys.stderr)
+            return 2
+        if cmd == "use":
+            store["active"] = ns.name
+        else:
+            del store["profiles"][ns.name]
+            if store["active"] == ns.name:
+                store["active"] = next(iter(store["profiles"]), "")
+        ap.save_store(store)
+        print(f"{cmd}: {ns.name} (active: {store['active'] or 'none'})")
+        return 0
+    if cmd == "test":
+        try:
+            profile = ap.get_profile(ns.name)
+            provider = ap.build_chat_provider(profile, timeout=300)
+            resp = provider.chat(
+                [{"role": "user", "content": "Reply with exactly: ANGERONA_OK"}],
+                model=profile.model, thinking=profile.effort, max_tokens=2048,
+            )
+        except Exception as exc:  # noqa: BLE001
+            from .agents.cloudflare_ai import redact_secrets
+
+            print(f"FAIL {ns.name or 'active profile'}: {redact_secrets(str(exc))[:800]}", file=sys.stderr)
+            return 1
+        ok = "ANGERONA_OK" in resp.content
+        print(f"{'OK  ' if ok else 'WARN'} {profile.name} ({profile.kind}) model={resp.model} "
+              f"effort={resp.reasoning_effort} tokens={resp.prompt_tokens}/{resp.completion_tokens} "
+              f"{resp.latency_seconds:.1f}s reply={resp.content.strip()[:60]!r}")
+        return 0 if ok else 1
+    return 2
 
 def _cmd_go_summary(ns) -> int:
     """Summarize Go user functions, .rodata crypto/string constants, and Ghidra targets."""

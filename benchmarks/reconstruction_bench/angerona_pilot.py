@@ -1,0 +1,126 @@
+"""Run the Angerona candidate on a frozen real-CLI pilot (see ghidra_pilot.py).
+
+Reads ``plan.json`` / ``inputs.json`` written by the baseline pilot and reconstructs
+each frozen target with an AI profile. The repair loop only sees the DEV inputs
+below, which are not in the evaluation suite; every evaluation input stays
+held out until the rebuilt binary is final. Writes ``angerona.json`` in the same
+report schema as ``ghidra.json`` so ``compare_quality`` can pair them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import time
+from pathlib import Path
+
+from src.analysis.binary_bequiv import program_cli_diff
+from src.analysis.reconstructor import ReconstructConfig, reconstruct_binary
+
+from .compare_quality import REPORT_SCHEMA, digest
+
+# Repair-loop inputs, disjoint from ghidra_pilot._PILOT evaluation inputs.
+_DEV_INPUTS = {
+    "basename": [{"args": ["a/b/report.txt"], "stdin": ""}, {"args": ["-s", ".txt", "dir/x.txt"], "stdin": ""}],
+    "rev": [{"args": [], "stdin": "hello world\n"}, {"args": [], "stdin": "ab\n\ncd\n"}],
+    "gzip": [{"args": ["-n", "-c"], "stdin": "dev input line\n"}, {"args": ["-n", "-c", "-9"], "stdin": "zz" * 40}],
+}
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_seconds: float | None,
+        parallel: int = 4, resume: bool = False,
+        max_rounds: int, only: list[str] | None) -> dict:
+    from src.agents.ai_profiles import build_chat_provider, get_profile
+
+    plan = json.loads((pilot / "plan.json").read_text(encoding="utf-8"))
+    inputs = json.loads((pilot / "inputs.json").read_text(encoding="utf-8"))
+    limits = plan["limits"]
+    profile = get_profile(profile_name)
+    report_path = pilot / "angerona.json"
+    rows: list[dict] = []
+    for case in plan["cases"]:
+        name = case["id"]
+        if only and name not in only:
+            continue
+        original = pilot / name / "original" / name
+        if _sha256(original) != case["target_sha256"]:
+            raise RuntimeError(f"{name}: target bytes differ from the frozen plan")
+        cases = inputs[name]
+        dev = _DEV_INPUTS[name]
+        if any(json.dumps(d, sort_keys=True) == json.dumps(c, sort_keys=True) for d in dev for c in cases):
+            raise RuntimeError(f"{name}: a dev input leaks into the evaluation suite")
+        # Resume from the newest earlier workspace of this case (journal survives crashes/restarts).
+        prior = sorted((pilot / name / "angerona").glob("*/raw/_reconstruct_stage/journal.jsonl"),
+                       key=lambda p: p.stat().st_mtime) if resume else []
+        resume_from = str(prior[-1].parents[2]) if prior else None
+        client = build_chat_provider(profile)
+        rcfg = ReconstructConfig(
+            engine="ghidra", primary_model=profile.model or profile.kind,
+            reviewer_model=profile.reviewer_model or profile.model or profile.kind,
+            repair_model=profile.repair_model or profile.model or profile.kind,
+            thinking=profile.effort or "max", max_rounds=max_rounds, max_functions=0,
+            max_cost_usd=max_cost_usd if (max_cost_usd and profile.kind == "cloudflare") else None,
+            max_wall_seconds=max_wall_seconds or None, output_dir=str(pilot / name / "angerona"),
+            cli_test_cases=dev, run_security_review=False, parallel_functions=parallel,
+            resume_from=resume_from,
+        )
+        started = time.monotonic()
+        status, error, res = "unavailable", "", None
+        try:
+            res = reconstruct_binary(original, rcfg, ai_client=client,
+                                     progress_cb=lambda m, n=name: print(f"[{n}] {m}", flush=True))
+            if res.whole_project_compiled and res.rebuilt_binary:
+                status = "strict_link_passed"
+            elif res.whole_build_status not in ("not_run", ""):
+                status = "strict_link_failed"
+        except Exception as exc:  # noqa: BLE001  record the failure, keep the case in the denominator
+            error = f"{type(exc).__name__}: {exc}"[:2000]
+        behavior = (program_cli_diff(original, Path(res.rebuilt_binary), cases, **limits)
+                    if status == "strict_link_passed" else None)
+        rows.append({
+            "case_id": name, "target_sha256": case["target_sha256"], "suite_sha256": case["suite_sha256"],
+            "build_status": status, "matched": behavior.cases_passed if behavior else 0,
+            "diverged": len(behavior.mismatches) if behavior else 0,
+            "unevaluable": behavior.cases_unevaluable if behavior else len(cases),
+            "artifact_sha256": _sha256(Path(res.rebuilt_binary)) if behavior else None,
+            "seconds": round(time.monotonic() - started, 3),
+            "ai_usage": (res.ai_usage if res else client.usage.as_dict()),
+            "whole_build_status": res.whole_build_status if res else "exception",
+            "functions": len(res.functions) if res else 0,
+            "project_dir": res.project_dir if res else "",
+            "error": error,
+        })
+        print(f"{name}: {status} matched={rows[-1]['matched']}/{len(cases)} {error[:200]}", flush=True)
+        report_path.write_text(json.dumps({
+            "schema": REPORT_SCHEMA, "plan_sha256": digest(plan), "system": "angerona",
+            "system_revision": f"angerona reconstruct + {profile.kind}:{profile.model} effort={profile.effort}",
+            "observations": rows,
+        }, indent=2), encoding="utf-8")
+    return {"targets": len(rows), "strict_builds": sum(r["build_status"] == "strict_link_passed" for r in rows)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pilot", type=Path, required=True, help="Output directory of ghidra_pilot.")
+    parser.add_argument("--ai-profile", required=True)
+    parser.add_argument("--max-cost-usd", type=float, default=None, help="Optional per-target cap (Cloudflare only).")
+    parser.add_argument("--max-wall-seconds", type=float, default=None, help="Optional per-target cap (default: none).")
+    parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--parallel-functions", type=int, default=4)
+    parser.add_argument("--resume", action="store_true", help="Continue from the newest journal of each case.")
+    parser.add_argument("--only", default="", help="Comma-separated case ids.")
+    ns = parser.parse_args()
+    only = [x.strip() for x in ns.only.split(",") if x.strip()] or None
+    print(json.dumps(run(ns.pilot.resolve(), ns.ai_profile, max_cost_usd=ns.max_cost_usd,
+                         max_wall_seconds=ns.max_wall_seconds, max_rounds=ns.max_rounds, only=only,
+                         parallel=ns.parallel_functions, resume=ns.resume)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

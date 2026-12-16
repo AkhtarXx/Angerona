@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 import hashlib
 from contextlib import contextmanager
 from pathlib import Path
@@ -273,8 +274,11 @@ class IdaEngine:
             cmd = sandbox.wrap(cmd, writable_dirs=[self.config.state_dir], readonly_binds=ro)
         start = time.monotonic()
         output_path = Path(args[1]).resolve()
-        stdout_path = output_path.with_suffix(output_path.suffix + ".stdout.partial")
-        stderr_path = output_path.with_suffix(output_path.suffix + ".stderr.partial")
+        # Per-invocation names: two runs on one target (pre-analysis + export) otherwise share
+        # these files, and on Windows the next run's open handle blocks this run's unlink.
+        run_tag = f".{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        stdout_path = output_path.with_suffix(output_path.suffix + run_tag + ".stdout.partial")
+        stderr_path = output_path.with_suffix(output_path.suffix + run_tag + ".stderr.partial")
         requested = float(timeout or 0)
         idle_timeout = max(900.0, requested) if requested else 900.0
         # ida_dump.py's per-function soft-cancel watchdog fires at 900s, and the
@@ -395,8 +399,9 @@ class IdaEngine:
             remaining = max(0.001, deadline_monotonic - time.monotonic())
             wall_timeout = min(wall_timeout, remaining)
             idle_timeout = min(idle_timeout, wall_timeout)
-        stdout_path = out_json.with_suffix(out_json.suffix + ".idat.stdout.partial")
-        stderr_path = out_json.with_suffix(out_json.suffix + ".idat.stderr.partial")
+        run_tag = f".{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        stdout_path = out_json.with_suffix(out_json.suffix + run_tag + ".idat.stdout.partial")
+        stderr_path = out_json.with_suffix(out_json.suffix + run_tag + ".idat.stderr.partial")
         try:
             try:
                 with self._ida_host_lock(timeout=wall_timeout):
@@ -469,10 +474,13 @@ class IdaEngine:
         ``open_database rc=4``. A unique staging directory also prevents two
         callers from racing over the same database files.
         """
-        staging_root = cache_dir / "input"
+        # Stage under a short root, not inside the (sha-named) cache dir: on Windows the
+        # cache path plus a sha-named sample passed MAX_PATH (260) and idalib failed.
+        staging_root = self.config.state_dir / "st"
         staging_root.mkdir(parents=True, exist_ok=True)
-        dest_dir = Path(tempfile.mkdtemp(prefix=f"{binary.name}-", dir=staging_root))
-        dest = dest_dir / binary.name
+        dest_dir = Path(tempfile.mkdtemp(prefix="s-", dir=staging_root))
+        name = binary.name if len(binary.name) <= 80 else binary.stem[:72] + binary.suffix[-8:]
+        dest = dest_dir / name
         try:
             shutil.copy2(binary, dest)
         except Exception as exc:  # noqa: BLE001
@@ -494,6 +502,7 @@ class IdaEngine:
         allowed_ranges: list[dict] | None = None,
         range_authority_sha256: str | None = None,
         native_authority_token: str | None = None,
+        target_functions: list[str] | None = None,
     ) -> dict:
         """Open + auto-analyze a binary with idalib, returning the structured JSON dump.
 
@@ -540,6 +549,9 @@ class IdaEngine:
             f"full_{max_functions if max_functions > 0 else 'all'}"
             if decompile else "meta"
         )
+        clean_targets = [str(t).strip() for t in (target_functions or []) if str(t).strip()]
+        if clean_targets and decompile and not restricted:
+            tag = f"{tag}_tf_{hashlib.sha256(','.join(clean_targets).encode()).hexdigest()[:10]}"
         if restricted:
             tag = f"restricted_{range_authority_sha256}"
         cache_file = cache_dir / f"analysis_ida_{tag}.json"
@@ -595,6 +607,8 @@ class IdaEngine:
         if decompile and max_functions <= 0 and not restricted:
             # Honor "0 = ALL" like the Ghidra engine (no silent truncation).
             mode_args = ["full", "0"]
+        if clean_targets and decompile and not restricted:
+            mode_args = ["full", str(max(0, max_functions)), ",".join(clean_targets)]
         args = [str(staged), str(cache_file), *mode_args]
         # Never accept a stale cache artifact as the result of a failed rerun.
         cache_file.unlink(missing_ok=True)

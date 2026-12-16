@@ -6,7 +6,8 @@ Run under a Python that has the ``idapro`` (idalib) module activated, e.g.::
 
 Modes:
     meta                 metadata + functions (no C) + strings + imports + exports + symbols
-    full [max_funcs]     as meta, plus decompiled C for up to max_funcs functions (0 = all)
+    full [max_funcs] [t1,t2]  as meta, plus decompiled C for up to max_funcs functions (0 = all);
+                         with targets, only those names/addresses are decompiled
     function <name|addr> decompile + disassemble a single function
 
 Produces the same JSON *shape* (for every field the pipeline consumes) as the Ghidra
@@ -938,11 +939,66 @@ def _exception_handler_functions(exception_regions: list[dict]) -> list[dict]:
     return result
 
 
+def _apply_jni_types() -> int:
+    """Type JNI entry points with IDA's bundled Android type library.
+
+    ``Java_*`` gets ``JNIEnv *env, jobject thiz`` and ``JNI_OnLoad`` gets
+    ``JavaVM *vm``; other parameters keep IDA's own guess. Turns ``*(a1 + 1368)``
+    into ``(*env)->GetArrayLength(env, a)``. ARM/ARM64 only: IDA ships no x86 Android til.
+    """
+    import ida_hexrays
+    import ida_ida
+    import ida_typeinf
+    import idautils
+
+    if "arm" not in str(_safe(lambda: ida_ida.inf_get_procname(), "")).lower():
+        return 0
+    targets = [(ea, _func_name(ea)) for ea in _safe(lambda: list(idautils.Functions()), [])]
+    targets = [(ea, n) for ea, n in targets if n.startswith("Java_") or n == "JNI_OnLoad"]
+    if not targets:
+        return 0
+    til = "android_arm64" if _safe(lambda: ida_ida.inf_is_64bit(), False) else "android_arm"
+    if not _safe(lambda: ida_typeinf.add_til(til, ida_typeinf.ADDTIL_DEFAULT), 0):
+        return 0
+    typed = 0
+    for ea, name in targets:
+        first = ["JavaVM *"] if name == "JNI_OnLoad" else ["JNIEnv *", "jobject"]
+        # Hex-Rays' own prototype carries the real argument count; guess_tinfo before
+        # decompiling returns "()" and applying that would erase every argument.
+        cfunc = _safe(lambda: ida_hexrays.decompile(ea))
+        tif = ida_typeinf.tinfo_t()
+        if cfunc is not None:
+            _safe(lambda: cfunc.get_func_type(tif))
+        fi = ida_typeinf.func_type_data_t()
+        if tif.empty() or not _safe(lambda: tif.get_func_details(fi)) or fi.size() < len(first):
+            continue
+        for i, decl in enumerate(first):
+            if i >= fi.size():
+                break
+            t = ida_typeinf.tinfo_t()
+            if _safe(lambda: t.get_named_type(None, decl.rstrip(" *"))):
+                fi[i].type = ida_typeinf.tinfo_t(t) if not decl.endswith("*") else _ptr(t)
+                fi[i].name = ("vm" if name == "JNI_OnLoad" else ("env", "thiz")[i])
+        new = ida_typeinf.tinfo_t()
+        if _safe(lambda: new.create_func(fi)) and _safe(lambda: ida_typeinf.apply_tinfo(ea, new, ida_typeinf.TINFO_DEFINITE)):
+            _safe(lambda: ida_hexrays.mark_cfunc_dirty(ea))  # next decompile uses the new type
+            typed += 1
+    return typed
+
+
+def _ptr(t):
+    import ida_typeinf
+    p = ida_typeinf.tinfo_t()
+    p.create_ptr(t)
+    return p
+
+
 def collect_functions(
     *,
     decompile: bool,
     max_functions: int,
     exception_regions: list[dict] | None = None,
+    target_eas: set | None = None,
 ) -> list:
     import idautils
     eas = [ea for ea in _safe(lambda: list(idautils.Functions()), []) if _allowed(ea)]
@@ -952,6 +1008,8 @@ def collect_functions(
     _progress("functions", 0, len(eas))
     for index, ea in enumerate(eas, 1):
         do_dc = decompile and (max_functions == 0 or decompiled < max_functions)
+        if target_eas is not None:
+            do_dc = decompile and ea in target_eas
         entry = _function_entry(ea, decompile=do_dc)
         if do_dc:
             if "decompiled" in entry:
@@ -1911,7 +1969,8 @@ def _find_function_ea(name_or_addr: str):
     return None
 
 
-def run(binary: str, out_path: str, mode: str, max_functions: int, func: str | None) -> dict:
+def run(binary: str, out_path: str, mode: str, max_functions: int, func: str | None,
+        targets: list | None = None) -> dict:
     import idapro
     _progress("open-database")
     restricted = mode == "restricted"
@@ -1935,10 +1994,27 @@ def run(binary: str, out_path: str, mode: str, max_functions: int, func: str | N
             decompile = mode in {"full", "restricted"}
             _progress("exception-regions")
             exception_regions = [] if restricted else collect_exception_regions()
+            if decompile and not restricted:
+                _progress("jni-types", _apply_jni_types(), 0)
+            target_eas = None
+            if targets:
+                import ida_funcs
+                target_eas = set()
+                for t in targets:
+                    ea = _find_function_ea(t)
+                    if ea is None:
+                        continue
+                    # Stripped Go/Rust/firmware: an address with no function yet gets one.
+                    if _safe(lambda: ida_funcs.get_func(ea)) is None:
+                        _safe(lambda: ida_funcs.add_func(ea))
+                    f = _safe(lambda: ida_funcs.get_func(ea))
+                    if f is not None:
+                        target_eas.add(f.start_ea)
             funcs = collect_functions(
                 decompile=decompile,
                 max_functions=max_functions,
                 exception_regions=exception_regions,
+                target_eas=target_eas,
             )
             external_count = sum(1 for fn in funcs if fn.get("is_external"))
             imports, exports, symbols = collect_imports(), collect_exports(), collect_symbols()
@@ -1987,13 +2063,16 @@ def main(argv: list) -> int:
             max_functions = int(argv[3])
         except ValueError:
             max_functions = 0
+    targets = None
+    if mode == "full" and len(argv) >= 5:
+        targets = [t.strip() for t in argv[4].split(",") if t.strip()] or None
     if mode == "function":
         func = argv[3] if len(argv) >= 4 else None
     if mode == "restricted":
         if len(argv) < 6:
             raise SystemExit("restricted mode requires range spec, authority hash, and launch token")
         _configure_restricted(argv[3], argv[4], argv[5])
-    run(binary, out_path, mode, max_functions, func)
+    run(binary, out_path, mode, max_functions, func, targets)
     return 0
 
 

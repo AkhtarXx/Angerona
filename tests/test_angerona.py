@@ -33,7 +33,8 @@ def _tmp_home():
 
 def _engine_ready() -> bool:
     from src.engines.ghidra import GhidraEngine
-    return GhidraEngine().status()["ready"]
+    # The sample is built by samples/build (Linux); without it there is nothing to analyze.
+    return SAMPLE.is_file() and GhidraEngine().status()["ready"]
 
 
 # --------------------------------------------------------------- pure/config

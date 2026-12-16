@@ -102,8 +102,9 @@ class JadxResult:
 def find_jadx_cli(cfg: Config | None = None) -> Path | None:
     """Locate the jadx CLI.
 
-    Order: ``JADX_CLI`` env -> vendored at ``vendor/jadx-{ver}/bin/jadx`` -> PATH.
-    A Windows .bat on any host is skipped. Returns None if no candidate exists
+    Order: ``JADX_CLI`` env -> vendored ``vendor/jadx-{ver}/bin/jadx`` (POSIX) ->
+    vendored ``vendor/jadx-{ver}/lib/jadx-*-all.jar`` (run via java) -> PATH.
+    A Windows .bat/.cmd is never used (cmd re-parses its arguments). Returns None if no candidate exists
     (callers must degrade gracefully rather than raise).
     """
     env = os.environ.get("JADX_CLI")
@@ -114,10 +115,17 @@ def find_jadx_cli(cfg: Config | None = None) -> Path | None:
     root = Path(__file__).resolve().parents[2]
     candidates = sorted((root / "vendor").glob("jadx*/bin/jadx"), reverse=True)
     for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        # On Windows X_OK is true for any file, but bin/jadx is a POSIX shell script.
+        if os.name != "nt" and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
+    # Windows: bin/jadx is a shell script and the .bat goes through cmd, so run the
+    # release's fat jar directly with java (same as apktool_*.jar).
+    if shutil.which("java"):
+        jars = sorted((root / "vendor").glob("jadx*/lib/jadx-*-all.jar"), reverse=True)
+        if jars:
+            return jars[0]
     which = shutil.which("jadx-cli") or shutil.which("jadx")
-    if which:
+    if which and not which.lower().endswith((".bat", ".cmd")):
         return Path(which)
     return None
 
@@ -525,7 +533,7 @@ def analyze_apk(
     cli = find_jadx_cli(cfg)
     if cli is None:
         return JadxResult(status="unavailable", apk_path=str(apk_path),
-                          note="jadx-cli not found (set JADX_CLI or vendor under vendor/jadx-*/bin)")
+                          note="jadx-cli not found (set JADX_CLI, or vendor a release under vendor/jadx-*/)")
 
     # Pre-extract the AndroidManifest.xml from the zip ourselves so a malformed
     # classes.dex cannot deny component-surface evidence: JADX may fail at the
@@ -576,8 +584,13 @@ def analyze_apk(
     env["JADX_CACHE_DIR"] = str(cache_dir)
     cpu_count = max(1, os.cpu_count() or 1)
     jadx_threads = max(1, min(8, cpu_count, max(1, heap_mb // 512)))
+    launcher = (
+        [shutil.which("java") or "java", f"-Xmx{heap_mb}m", "-Djava.awt.headless=true",
+         "-cp", str(cli), "jadx.cli.JadxCLI"]
+        if cli.suffix == ".jar" else [str(cli)]
+    )
     cmd = [
-        str(cli),
+        *launcher,
         "--output-dir", str(out_dir),
         "--no-imports",
         "--no-debug-info",

@@ -34,6 +34,8 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -84,6 +86,7 @@ from .decompile_prep import (
 from .evidence_chain_gate import validate_evidence_chain
 from .hardened_deobf import (
     almond_obfuscation_triage,
+    interprocedural_vm_dispatchers,
     prune_opaque_predicates,
     unflatten_cff_c,
 )
@@ -206,7 +209,10 @@ class ReconstructConfig:
     use_google_bindiff: bool = True
     request_timeout: int = 120
     # Total SSE stream time per call; stalls are still caught by the per-read socket timeout.
-    sse_wall_budget: float = 900.0
+    sse_wall_budget: float = 0.0                 # 0 = no wall cap; stalls are caught by stall_timeout
+    stall_timeout: float = 600.0                 # abandon an AI stream only after this long silent
+    max_output_tokens: int = 32768               # grows (doubling) when reasoning eats every token
+    parallel_functions: int = 1                  # functions reconstructed at once (same call-graph wave)
     resume_from: str | None = None               # previous run workspace whose journal.jsonl is reused
     # Cross-country SOTA pipeline upgrades (Germany/Spain/China/Korea/USA/Singapore)
     deflate_input: bool = True                   # DEFLATE-D token compression
@@ -1563,6 +1569,7 @@ def reconstruct_binary(
         creds_file=rcfg.creds_file,
         timeout=rcfg.request_timeout,
         sse_wall_budget=rcfg.sse_wall_budget,
+        stall_timeout=rcfg.stall_timeout,
         api_base=rcfg.api_base,
         api_key_env=rcfg.api_key_env,
         allow_remote=rcfg.allow_remote_ai,
@@ -1792,8 +1799,13 @@ def reconstruct_binary(
     crypto_findings = detect_crypto_loops_and_keys(ordered_funcs)
     crypto_by_fn = {c.function_name: c for c in crypto_findings}
     floss_by_fn = {d.name: d for d in floss_candidates[:5]}
+    # Step-VM handlers whose dispatch loop sits in a caller (per-function triage misses these).
+    vm_loop_by_fn = interprocedural_vm_dispatchers(app_funcs)
+    if vm_loop_by_fn:
+        ws.log("reconstruct", f"Interprocedural VM: {len(vm_loop_by_fn)} step handler(s) {sorted(vm_loop_by_fn)}")
     hardened_triage = {
         "go": go_meta.as_dict() if go_meta.is_go_binary else {"is_go_binary": False},
+        "interprocedural_vm": vm_loop_by_fn,
         "rust": rust_meta.as_dict() if rust_meta.is_rust_binary else {"is_rust_binary": False},
         "unwind": unwind_meta.as_dict(),
         "macho": macho_meta.as_dict() if macho_meta.is_macho else {"is_macho": False},
@@ -1879,279 +1891,212 @@ def reconstruct_binary(
             return "max_wall_seconds"
         return ""
 
-    for idx, fdict in enumerate(ordered_funcs, 1):
-        budget_reason = _budget_exceeded()
-        if budget_reason:
-            ws.log(
-                "reconstruct",
-                f"Budget exhausted ({budget_reason}); stopping with incomplete status",
+    class _BudgetExceeded(RuntimeError):
+        pass
+
+    def _chat(
+        messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> Any:
+        reason = _budget_exceeded()
+        if reason:
+            raise _BudgetExceeded(reason)
+        return client.chat(messages, **kwargs)
+
+    # Names chosen by functions running in the same wave must not collide (duplicate symbols).
+    _name_lock = threading.Lock()
+    _name_owner: dict[str, int] = {}
+
+    def _reserve_name(name: str, owner: int) -> bool:
+        with _name_lock:
+            if name in used_clean_names and _name_owner.get(name) != owner:
+                return False
+            if _name_owner.setdefault(name, owner) != owner:
+                return False
+            return True
+
+    def _reconstruct_one(idx: int, fdict: dict[str, Any], journal_key: str) -> tuple[str, ReconstructedFunction, str]:
+            orig_name = str(fdict.get("name") or f"func_{idx}")
+            orig_addr = _parse_addr(fdict.get("entry") or fdict.get("address"))
+            orig_size = int(fdict.get("size") or 0)
+            raw_decomp = str(fdict.get("decompiled") or fdict.get("decompilation") or "")
+            is_main = (orig_name == main_orig_name) or (orig_name == "main")
+
+            if journal_key in resumed_entries:
+                entry = resumed_entries[journal_key]
+                return ("resumed", _record_from_journal(entry), str(entry.get("types") or ""))
+            if resumed_entries and resumed_count == 0 and idx == 1:
+                ws.log("reconstruct", "Resume journal does not match this binary/config/prompt; reconstructing from scratch")
+
+            # DEFLATE-D compression -> ProMBA/SiMBA/dewolf/Combing cleanup -> CFF un-flattening -> Z3 Opaque Predicate pruning -> FidelityGPT var compression
+            deflate_res = deflate_decompiled_c(raw_decomp) if rcfg.deflate_input else None
+            prepared_decomp = deflate_res.code if (deflate_res and deflate_res.code) else raw_decomp
+            simp_res = run_cf_mba_simplification(prepared_decomp)
+            prepared_decomp = simp_res.code
+            obf_triage = almond_obfuscation_triage(
+                disasm=str(fdict.get("disassembly") or ""),
+                decompiled=prepared_decomp,
             )
-            _emit(f"[budget] stopped after {idx - 1} function(s): {budget_reason}")
-            break
-        orig_name = str(fdict.get("name") or f"func_{idx}")
-        orig_addr = _parse_addr(fdict.get("entry") or fdict.get("address"))
-        orig_size = int(fdict.get("size") or 0)
-        raw_decomp = str(fdict.get("decompiled") or fdict.get("decompilation") or "")
-        is_main = (orig_name == main_orig_name) or (orig_name == "main")
+            if orig_name in vm_loop_by_fn:
+                obf_triage.vm_dispatcher_suspected = True
+                if "virtualization_obfuscation" not in obf_triage.techniques_suspected:
+                    obf_triage.techniques_suspected.append("virtualization_obfuscation")
+            if obf_triage.cff_detected:
+                cff_res = unflatten_cff_c(prepared_decomp)
+                if cff_res.unflattened and cff_res.clean_c:
+                    prepared_decomp = cff_res.clean_c
+            prepared_decomp, opaque_hits = prune_opaque_predicates(prepared_decomp)
+            prepared_decomp, _pruned_vars = compress_variable_dependencies(prepared_decomp)
+            deflate_saved = deflate_res.saved_pct if deflate_res else 0.0
+            halstead = compute_halstead_metrics(prepared_decomp)
+            loop_hints = extract_loop_and_jump_hints(prepared_decomp)
 
-        journal_key = _journal_key(target_sha, fdict, rcfg, prev_journal_key)
-        if journal_key in resumed_entries:
-            entry = resumed_entries[journal_key]
-            record = _record_from_journal(entry)
-            prev_journal_key = _commit_function(idx, orig_name, record, str(entry.get("types") or ""), journal_key)
-            resumed_count += 1
-            _emit(f"    -> [{record.trust_badge}] {record.clean_name} (resumed from journal)")
-            continue
-        if resumed_entries and resumed_count == 0 and idx == 1:
-            ws.log("reconstruct", "Resume journal does not match this binary/config/prompt; reconstructing from scratch")
-
-        # DEFLATE-D compression -> ProMBA/SiMBA/dewolf/Combing cleanup -> CFF un-flattening -> Z3 Opaque Predicate pruning -> FidelityGPT var compression
-        deflate_res = deflate_decompiled_c(raw_decomp) if rcfg.deflate_input else None
-        prepared_decomp = deflate_res.code if (deflate_res and deflate_res.code) else raw_decomp
-        simp_res = run_cf_mba_simplification(prepared_decomp)
-        prepared_decomp = simp_res.code
-        obf_triage = almond_obfuscation_triage(
-            disasm=str(fdict.get("disassembly") or ""),
-            decompiled=prepared_decomp,
-        )
-        if obf_triage.cff_detected:
-            cff_res = unflatten_cff_c(prepared_decomp)
-            if cff_res.unflattened and cff_res.clean_c:
-                prepared_decomp = cff_res.clean_c
-        prepared_decomp, opaque_hits = prune_opaque_predicates(prepared_decomp)
-        prepared_decomp, _pruned_vars = compress_variable_dependencies(prepared_decomp)
-        deflate_saved = deflate_res.saved_pct if deflate_res else 0.0
-        halstead = compute_halstead_metrics(prepared_decomp)
-        loop_hints = extract_loop_and_jump_hints(prepared_decomp)
-
-        # Zero-LLM pre-analysis hints (STRIDE + FidelityGPT RAG + CLAP + CENTRIS/SBridge + Hardened Obf/Crypto/Anti-Debug)
-        extra_sota_hints: list[str] = []
-        if obf_triage.techniques_suspected:
-            extra_sota_hints.append(
-                f"ALMOND/Blazytko obfuscation triage: {', '.join(obf_triage.techniques_suspected)} "
-                f"(cff_score={obf_triage.cff_score:.2f}, mba_density={obf_triage.mba_density:.2f})"
-            )
-        if opaque_hits:
-            extra_sota_hints.append(f"Z3 Backward-Bounded DSE proved {len(opaque_hits)} opaque predicate(s) — dead branches marked.")
-        if orig_name in crypto_by_fn:
-            cf = crypto_by_fn[orig_name]
-            extra_sota_hints.append(
-                f"Where's Crypto?/CREBench: `{cf.primitive_family}` (key_exposure={cf.key_exposure_mode}, conf={cf.confidence:.2f})"
-            )
-        if orig_name in floss_by_fn:
-            fd = floss_by_fn[orig_name]
-            extra_sota_hints.append(
-                f"FLOSS/Edie string-decoder candidate (z_score={fd.z_score:.2f}, signals={', '.join(fd.signals)})"
-            )
-        anti_hits = scan_anti_analysis_patterns(
-            disasm=str(fdict.get("disassembly") or ""),
-            decompiled=raw_decomp,
-            function_name=orig_name,
-        )
-        for ah in anti_hits[:3]:
-            extra_sota_hints.append(f"Anti-analysis ({ah.category}): {ah.detail}")
-        if go_meta.is_go_binary and go_meta.uses_regabi:
-            extra_sota_hints.append(f"Go binary ({go_meta.go_version or go_meta.pclntab_version}, regabi): expect multi-register tuple returns and (ptr, len) strings.")
-        if rust_meta.is_rust_binary:
-            extra_sota_hints.append(f"Rust binary ({rust_meta.rustc_version or 'stripped'}): preserve Option/Result discriminants and ignore cold panic unwinding boilerplate.")
-        stride_types = stride_ngram_infer_types(prepared_decomp)
-        if stride_types:
-            tsum = ", ".join(f"`{v}`: `{t}`" for v, t in list(stride_types.items())[:8])
-            extra_sota_hints.append(f"STRIDE contextual n-gram type hints: {tsum}")
-        rag_info = retrieve_distortion_rag_hints(prepared_decomp)
-        extra_sota_hints.extend(rag_info.get("hints") or [])
-        clap_hits = clap_retrieve_semantic_idioms(fdict)
-        if clap_hits:
-            top_c = clap_hits[0]
-            extra_sota_hints.append(f"CLAP semantic idiom match: `{top_c['idiom']}` ({top_c['description']}, conf={top_c['confidence']})")
-        oss_hit = oss_index.match_function(prepared_decomp)
-        if oss_hit.matched:
-            extra_sota_hints.append(
-                f"CENTRIS/SBridge OSS provenance hint: matches `{oss_hit.component}::{oss_hit.upstream_function}` "
-                f"({oss_hit.match_kind}, conf={oss_hit.confidence:.2f})"
-            )
-        if orig_name in cpp_ofg_hints_by_fn:
-            extra_sota_hints.extend(cpp_ofg_hints_by_fn[orig_name][:4])
-
-        routed_model, routed_thinking = select_model_for_complexity(
-            halstead,
-            primary_model=rcfg.primary_model,
-            fast_model=rcfg.reviewer_model,
-            default_thinking=rcfg.thinking,
-            adaptive_routing=rcfg.adaptive_routing,
-            is_main=is_main,
-        )
-
-        orig_fp = extract_function_fingerprint(
-            bp,
-            function_name=orig_name if not build_profile.is_stripped else None,
-            function_address=orig_addr if orig_addr > 0 else None,
-            function_size=orig_size if orig_size > 0 else None,
-            known_strings=fdict.get("strings") or [],
-            known_callees=fdict.get("callees") or [],
-        )
-        fp_summary = orig_fp.as_dict() if orig_fp is not None else None
-
-        _emit(
-            f"  [{idx}/{len(ordered_funcs)}] Reconstructing {orig_name} @ {hex(orig_addr)} "
-            f"(is_main={is_main}, halstead={halstead.tier}/{halstead.difficulty:.1f}, deflate=-{deflate_saved:.0f}%)..."
-        )
-
-        user_prompt = _build_function_prompt(
-            fdict,
-            is_main=is_main,
-            header_state=header_state,
-            build_profile=build_profile,
-            fp_summary=fp_summary,
-            all_app_names=all_app_names,
-            prepared_decomp=prepared_decomp,
-            struct_hints=typeflow_result.function_hints.get(orig_name),
-            loop_jump_hints=loop_hints,
-            halstead_info=halstead.as_dict(),
-            extra_sota_hints=extra_sota_hints,
-            globals_summary=globals_res.prompt_summary,
-        )
-        conversation: list[dict[str, str]] = [
-            {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        best_rank = (-1, -1, -1, -1, -1.0, -1.0)
-        best_record: ReconstructedFunction | None = None
-        best_types = ""
-        best_stage_file: Path | None = None
-        cached_sym_seeds: list[list[Any]] | None = None
-
-        class _BudgetExceeded(RuntimeError):
-            pass
-
-        def _chat(
-            messages: list[dict[str, Any]],
-            **kwargs: Any,
-        ) -> Any:
-            reason = _budget_exceeded()
-            if reason:
-                raise _BudgetExceeded(reason)
-            return client.chat(messages, **kwargs)
-
-        def _evaluate_candidate(
-            *,
-            round_tag: str,
-            round_no_val: int,
-            raw_clean: str,
-            types_block: str,
-            code_body: str,
-            proto: str,
-            parsed_obj: dict[str, Any],
-            model_used_name: str,
-            ddpf_used: bool = False,
-            skin_applied: bool = False,
-        ) -> tuple[ReconstructedFunction, tuple[int, int, int, int, float, float], str, FunctionDiffResult | None, str, BinaryEquivalenceResult | None, VulnErasureReport | None, Path]:
-            nonlocal cached_sym_seeds
-            fn_stage = stage_root / f"fn_{idx:03d}_{round_tag}"
-            fn_stage.mkdir(parents=True, exist_ok=True)
-            if types_block.strip().startswith(("{", "[")):
-                ws.log("reconstruct", f"{orig_name}: rejected non-C types block")
-                types_block = ""
-            code_rejected = not _valid_reconstructed_code(code_body, raw_clean)
-            if code_rejected:
-                ws.log(
-                    "reconstruct",
-                    f"{orig_name}: rejected non-C model output before writing src/",
+            # Zero-LLM pre-analysis hints (STRIDE + FidelityGPT RAG + CLAP + CENTRIS/SBridge + Hardened Obf/Crypto/Anti-Debug)
+            extra_sota_hints: list[str] = []
+            if obf_triage.techniques_suspected:
+                extra_sota_hints.append(
+                    f"ALMOND/Blazytko obfuscation triage: {', '.join(obf_triage.techniques_suspected)} "
+                    f"(cff_score={obf_triage.cff_score:.2f}, mba_density={obf_triage.mba_density:.2f})"
                 )
-                code_body = (
-                    f"/* Angerona rejected non-C model output for {raw_clean}; "
-                    "see raw journal for the provider response. */"
+            if orig_name in vm_loop_by_fn:
+                extra_sota_hints.append(
+                    f"Interprocedural VM: single-step opcode handler; fetch/dispatch loop is in "
+                    f"`{vm_loop_by_fn[orig_name]}` (name the switch cases as VM opcodes)."
                 )
-            (fn_stage / "reconstructed_types.h").write_text(
-                header_state.render_header(extra_types=types_block), encoding="utf-8"
+            if opaque_hits:
+                extra_sota_hints.append(f"Z3 Backward-Bounded DSE proved {len(opaque_hits)} opaque predicate(s) — dead branches marked.")
+            if orig_name in crypto_by_fn:
+                cf = crypto_by_fn[orig_name]
+                extra_sota_hints.append(
+                    f"Where's Crypto?/CREBench: `{cf.primitive_family}` (key_exposure={cf.key_exposure_mode}, conf={cf.confidence:.2f})"
+                )
+            if orig_name in floss_by_fn:
+                fd = floss_by_fn[orig_name]
+                extra_sota_hints.append(
+                    f"FLOSS/Edie string-decoder candidate (z_score={fd.z_score:.2f}, signals={', '.join(fd.signals)})"
+                )
+            anti_hits = scan_anti_analysis_patterns(
+                disasm=str(fdict.get("disassembly") or ""),
+                decompiled=raw_decomp,
+                function_name=orig_name,
             )
-            cand_src = fn_stage / f"{raw_clean}.c"
-            cand_src.write_text('#include "reconstructed_types.h"\n\n' + code_body + "\n", encoding="utf-8")
-
-            compile_units = list(verified_helper_sources) + [cand_src]
-            deduplicate_project_globals(compile_units, preserve_order=True)
-            struct_results_by_bin: dict[str, FunctionDiffResult] = {}
-
-            def _score_build(out_bin: Path, _cand: BuildCandidate) -> float:
-                sd = diff_function_binaries(
-                    bp,
-                    out_bin,
-                    original_name=orig_name if not build_profile.is_stripped else None,
-                    original_address=orig_addr if orig_addr > 0 else None,
-                    original_size=orig_size if orig_size > 0 else None,
-                    recompiled_name=raw_clean,
-                    known_strings=fdict.get("strings") or [],
-                    known_callees=fdict.get("callees") or [],
-                    threshold=rcfg.structural_threshold,
+            for ah in anti_hits[:3]:
+                extra_sota_hints.append(f"Anti-analysis ({ah.category}): {ah.detail}")
+            if go_meta.is_go_binary and go_meta.uses_regabi:
+                extra_sota_hints.append(f"Go binary ({go_meta.go_version or go_meta.pclntab_version}, regabi): expect multi-register tuple returns and (ptr, len) strings.")
+            if rust_meta.is_rust_binary:
+                extra_sota_hints.append(f"Rust binary ({rust_meta.rustc_version or 'stripped'}): preserve Option/Result discriminants and ignore cold panic unwinding boilerplate.")
+            stride_types = stride_ngram_infer_types(prepared_decomp)
+            if stride_types:
+                tsum = ", ".join(f"`{v}`: `{t}`" for v, t in list(stride_types.items())[:8])
+                extra_sota_hints.append(f"STRIDE contextual n-gram type hints: {tsum}")
+            rag_info = retrieve_distortion_rag_hints(prepared_decomp)
+            extra_sota_hints.extend(rag_info.get("hints") or [])
+            clap_hits = clap_retrieve_semantic_idioms(fdict)
+            if clap_hits:
+                top_c = clap_hits[0]
+                extra_sota_hints.append(f"CLAP semantic idiom match: `{top_c['idiom']}` ({top_c['description']}, conf={top_c['confidence']})")
+            oss_hit = oss_index.match_function(prepared_decomp)
+            if oss_hit.matched:
+                extra_sota_hints.append(
+                    f"CENTRIS/SBridge OSS provenance hint: matches `{oss_hit.component}::{oss_hit.upstream_function}` "
+                    f"({oss_hit.match_kind}, conf={oss_hit.confidence:.2f})"
                 )
-                struct_results_by_bin[str(out_bin)] = sd
-                return sd.similarity
+            if orig_name in cpp_ofg_hints_by_fn:
+                extra_sota_hints.extend(cpp_ofg_hints_by_fn[orig_name][:4])
 
-            win_compile, _best_s, _hist = sweep_best_build(
+            routed_model, routed_thinking = select_model_for_complexity(
+                halstead,
+                primary_model=rcfg.primary_model,
+                fast_model=rcfg.reviewer_model,
+                default_thinking=rcfg.thinking,
+                adaptive_routing=rcfg.adaptive_routing,
+                is_main=is_main,
+            )
+
+            orig_fp = extract_function_fingerprint(
                 bp,
-                compile_units,
-                fn_stage / "builds",
-                _score_build,
-                include_dirs=[fn_stage],
-                tolerant_link=True,
-                auto_main=not is_main or build_profile.binary_format == "pe",
-                max_candidates=4,
+                function_name=orig_name if not build_profile.is_stripped else None,
+                function_address=orig_addr if orig_addr > 0 else None,
+                function_size=orig_size if orig_size > 0 else None,
+                known_strings=fdict.get("strings") or [],
+                known_callees=fdict.get("callees") or [],
+            )
+            fp_summary = orig_fp.as_dict() if orig_fp is not None else None
+
+            _emit(
+                f"  [{idx}/{len(ordered_funcs)}] Reconstructing {orig_name} @ {hex(orig_addr)} "
+                f"(is_main={is_main}, halstead={halstead.tier}/{halstead.difficulty:.1f}, deflate=-{deflate_saved:.0f}%)..."
             )
 
-            compile_ok = bool(win_compile and win_compile.ok and win_compile.output_binary) and not code_rejected
-            compile_err = "rejected non-C model output" if code_rejected else ""
-            link_stubs_used = False
-            if not compile_ok and not code_rejected:
-                cands = candidate_profiles(build_profile, max_candidates=1)
-                if cands:
-                    err_out = compile_with_candidate(
-                        compile_units,
-                        fn_stage / "err_probe.out",
-                        cands[0],
-                        include_dirs=[fn_stage],
-                        tolerant_link=True,
-                        auto_main=not is_main or build_profile.binary_format == "pe",
+            user_prompt = _build_function_prompt(
+                fdict,
+                is_main=is_main,
+                header_state=header_state,
+                build_profile=build_profile,
+                fp_summary=fp_summary,
+                all_app_names=all_app_names,
+                prepared_decomp=prepared_decomp,
+                struct_hints=typeflow_result.function_hints.get(orig_name),
+                loop_jump_hints=loop_hints,
+                halstead_info=halstead.as_dict(),
+                extra_sota_hints=extra_sota_hints,
+                globals_summary=globals_res.prompt_summary,
+            )
+            conversation: list[dict[str, str]] = [
+                {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ]
+
+            best_rank = (-1, -1, -1, -1, -1.0, -1.0)
+            best_record: ReconstructedFunction | None = None
+            best_types = ""
+            best_stage_file: Path | None = None
+            cached_sym_seeds: list[list[Any]] | None = None
+
+            def _evaluate_candidate(
+                *,
+                round_tag: str,
+                round_no_val: int,
+                raw_clean: str,
+                types_block: str,
+                code_body: str,
+                proto: str,
+                parsed_obj: dict[str, Any],
+                model_used_name: str,
+                ddpf_used: bool = False,
+                skin_applied: bool = False,
+            ) -> tuple[ReconstructedFunction, tuple[int, int, int, int, float, float], str, FunctionDiffResult | None, str, BinaryEquivalenceResult | None, VulnErasureReport | None, Path]:
+                nonlocal cached_sym_seeds
+                fn_stage = stage_root / f"fn_{idx:03d}_{round_tag}"
+                fn_stage.mkdir(parents=True, exist_ok=True)
+                if types_block.strip().startswith(("{", "[")):
+                    ws.log("reconstruct", f"{orig_name}: rejected non-C types block")
+                    types_block = ""
+                code_rejected = not _valid_reconstructed_code(code_body, raw_clean)
+                if code_rejected:
+                    ws.log(
+                        "reconstruct",
+                        f"{orig_name}: rejected non-C model output before writing src/",
                     )
-                    compile_err = err_out.stderr
-                    if "undefined reference" in compile_err:
-                        stub = _synthesize_link_stubs(compile_err, fn_stage)
-                        if stub is not None:
-                            retry = compile_with_candidate(
-                                [*compile_units, stub],
-                                fn_stage / "stub_link.out",
-                                cands[0],
-                                include_dirs=[fn_stage],
-                                tolerant_link=True,
-                                auto_main=not is_main or build_profile.binary_format == "pe",
-                            )
-                            if retry.ok and retry.output_binary:
-                                win_compile = retry
-                                compile_ok = True
-                                link_stubs_used = True
-                                compile_err += (
-                                    "\n[link stubs synthesized; semantic verification "
-                                    "remains DRAFT]"
-                                )
-                    # SLaDe / Psyche-C type-stub closure: suggest missing typedef/struct stubs on type errors
-                    psyche_stubs = psyche_c_type_closure(compile_err, header_state.render_header(extra_types=types_block))
-                    if psyche_stubs:
-                        compile_err = compile_err + "\n\n[Psyche-C suggested missing type stubs]:\n" + psyche_stubs
-                else:
-                    compile_err = "No C/C++ compiler found on host."
+                    code_body = (
+                        f"/* Angerona rejected non-C model output for {raw_clean}; "
+                        "see raw journal for the provider response. */"
+                    )
+                (fn_stage / "reconstructed_types.h").write_text(
+                    header_state.render_header(extra_types=types_block), encoding="utf-8"
+                )
+                cand_src = fn_stage / f"{raw_clean}.c"
+                cand_src.write_text('#include "reconstructed_types.h"\n\n' + code_body + "\n", encoding="utf-8")
 
-            sd_res: FunctionDiffResult | None = None
-            gb_dict: dict[str, Any] | None = None
-            behav_res: BinaryEquivalenceResult | None = None
-            region_hint = ""
-            sym_seed_count = 0
+                compile_units = list(verified_helper_sources) + [cand_src]
+                deduplicate_project_globals(compile_units, preserve_order=True)
+                struct_results_by_bin: dict[str, FunctionDiffResult] = {}
 
-            if compile_ok and win_compile and win_compile.output_binary and not link_stubs_used:
-                sd_res = struct_results_by_bin.get(str(win_compile.output_binary))
-                if sd_res is None:
-                    sd_res = diff_function_binaries(
+                def _score_build(out_bin: Path, _cand: BuildCandidate) -> float:
+                    sd = diff_function_binaries(
                         bp,
-                        win_compile.output_binary,
+                        out_bin,
                         original_name=orig_name if not build_profile.is_stripped else None,
                         original_address=orig_addr if orig_addr > 0 else None,
                         original_size=orig_size if orig_size > 0 else None,
@@ -2160,416 +2105,530 @@ def reconstruct_binary(
                         known_callees=fdict.get("callees") or [],
                         threshold=rcfg.structural_threshold,
                     )
+                    struct_results_by_bin[str(out_bin)] = sd
+                    return sd.similarity
 
-                if google_bindiff_ready:
-                    try:
-                        from . import bindiff as bd
-                        gb_v = bd.verify_reconstruction(
-                            app_cfg,
-                            ws,
-                            bp,
-                            cand_src,
-                            compiler=win_compile.candidate.compiler,
-                            extra_flags=" ".join(list(win_compile.candidate.flags) + [f"-I{fn_stage}"]),
-                            function_address=orig_addr if orig_addr > 0 else None,
-                            similarity_threshold=rcfg.structural_threshold,
-                            original_body=raw_decomp,
+                win_compile, _best_s, _hist = sweep_best_build(
+                    bp,
+                    compile_units,
+                    fn_stage / "builds",
+                    _score_build,
+                    include_dirs=[fn_stage],
+                    tolerant_link=True,
+                    auto_main=not is_main or build_profile.binary_format == "pe",
+                    max_candidates=4,
+                )
+
+                compile_ok = bool(win_compile and win_compile.ok and win_compile.output_binary) and not code_rejected
+                compile_err = "rejected non-C model output" if code_rejected else ""
+                link_stubs_used = False
+                if not compile_ok and not code_rejected:
+                    cands = candidate_profiles(build_profile, max_candidates=1)
+                    if cands:
+                        err_out = compile_with_candidate(
+                            compile_units,
+                            fn_stage / "err_probe.out",
+                            cands[0],
+                            include_dirs=[fn_stage],
+                            tolerant_link=True,
+                            auto_main=not is_main or build_profile.binary_format == "pe",
                         )
-                        if isinstance(gb_v, list):
-                            gb_v = gb_v[0] if gb_v else None
-                        if gb_v is not None:
-                            gb_dict = gb_v.as_dict()
-                    except Exception:
-                        gb_dict = None
+                        compile_err = err_out.stderr
+                        if "undefined reference" in compile_err:
+                            stub = _synthesize_link_stubs(compile_err, fn_stage)
+                            if stub is not None:
+                                retry = compile_with_candidate(
+                                    [*compile_units, stub],
+                                    fn_stage / "stub_link.out",
+                                    cands[0],
+                                    include_dirs=[fn_stage],
+                                    tolerant_link=True,
+                                    auto_main=not is_main or build_profile.binary_format == "pe",
+                                )
+                                if retry.ok and retry.output_binary:
+                                    win_compile = retry
+                                    compile_ok = True
+                                    link_stubs_used = True
+                                    compile_err += (
+                                        "\n[link stubs synthesized; semantic verification "
+                                        "remains DRAFT]"
+                                    )
+                        # SLaDe / Psyche-C type-stub closure: suggest missing typedef/struct stubs on type errors
+                        psyche_stubs = psyche_c_type_closure(compile_err, header_state.render_header(extra_types=types_block))
+                        if psyche_stubs:
+                            compile_err = compile_err + "\n\n[Psyche-C suggested missing type stubs]:\n" + psyche_stubs
+                    else:
+                        compile_err = "No C/C++ compiler found on host."
 
-                if raw_decomp and sd_res and not sd_res.verified:
-                    try:
-                        loc = localize_for_verdict(raw_decomp, code_body)
-                        if not loc.get("equivalent"):
-                            region_hint = str(loc.get("repair_prompt_fragment") or "")
-                    except Exception:
-                        pass
+                sd_res: FunctionDiffResult | None = None
+                gb_dict: dict[str, Any] | None = None
+                behav_res: BinaryEquivalenceResult | None = None
+                region_hint = ""
+                sym_seed_count = 0
 
-                # Real binary-vs-reconstructed behavioral equivalence + SymDec symbolic seeds!
-                if rcfg.verify_behavior and not is_main and orig_addr > 0:
-                    extra_vecs: list[list[Any]] = []
-                    if rcfg.symbolic_seeds:
-                        if cached_sym_seeds is None:
-                            sym_res = discover_symbolic_seeds(
-                                bp,
-                                original_address=orig_addr,
-                                reconstructed_c=code_body,
-                                func_name=raw_clean,
-                                max_paths=8,
-                                max_steps=50,
-                                timeout_seconds=5.0,
-                            )
-                            cached_sym_seeds = list(sym_res.seeds)
-                        extra_vecs.extend(cached_sym_seeds)
-                        sym_seed_count = len(cached_sym_seeds)
-                    behav_res = verify_function_behavior(
-                        bp,
-                        win_compile.output_binary,
-                        original_address=orig_addr,
-                        original_name=orig_name if not build_profile.is_stripped else None,
-                        recompiled_name=raw_clean,
-                        reconstructed_c=code_body,
-                        extra_vectors=extra_vecs or None,
-                        case_count=16,
-                    )
-                    # PCodeTrans + Basil causal trace-diff refinement whenever behavioral oracle diverges!
-                    if behav_res.status == "diverged":
+                if compile_ok and win_compile and win_compile.output_binary and not link_stubs_used:
+                    sd_res = struct_results_by_bin.get(str(win_compile.output_binary))
+                    if sd_res is None:
+                        sd_res = diff_function_binaries(
+                            bp,
+                            win_compile.output_binary,
+                            original_name=orig_name if not build_profile.is_stripped else None,
+                            original_address=orig_addr if orig_addr > 0 else None,
+                            original_size=orig_size if orig_size > 0 else None,
+                            recompiled_name=raw_clean,
+                            known_strings=fdict.get("strings") or [],
+                            known_callees=fdict.get("callees") or [],
+                            threshold=rcfg.structural_threshold,
+                        )
+
+                    if google_bindiff_ready:
                         try:
-                            tr_diff = insitu_breakpoint_trace_diff(
+                            from . import bindiff as bd
+                            gb_v = bd.verify_reconstruction(
+                                app_cfg,
+                                ws,
                                 bp,
-                                win_compile.output_binary,
-                                original_address=orig_addr,
-                                recompiled_name=raw_clean,
-                                reconstructed_c=code_body,
-                                vectors=extra_vecs[:6] if extra_vecs else None,
+                                cand_src,
+                                compiler=win_compile.candidate.compiler,
+                                extra_flags=" ".join(list(win_compile.candidate.flags) + [f"-I{fn_stage}"]),
+                                function_address=orig_addr if orig_addr > 0 else None,
+                                similarity_threshold=rcfg.structural_threshold,
+                                original_body=raw_decomp,
                             )
-                            if tr_diff.repair_hint:
-                                behav_res.repair_hint = (behav_res.repair_hint + " | " + tr_diff.repair_hint).strip(" |")
+                            if isinstance(gb_v, list):
+                                gb_v = gb_v[0] if gb_v else None
+                            if gb_v is not None:
+                                gb_dict = gb_v.as_dict()
+                        except Exception:
+                            gb_dict = None
+
+                    if raw_decomp and sd_res and not sd_res.verified:
+                        try:
+                            loc = localize_for_verdict(raw_decomp, code_body)
+                            if not loc.get("equivalent"):
+                                region_hint = str(loc.get("repair_prompt_fragment") or "")
                         except Exception:
                             pass
 
-            vuln_erasure = (
-                detect_vulnerability_erasure(raw_decomp, code_body)
-                if rcfg.vuln_erasure_guard
-                else VulnErasureReport(erased=False)
-            )
-            r2i_rep = compute_r2i_readability(code_body)
+                    # Real binary-vs-reconstructed behavioral equivalence + SymDec symbolic seeds!
+                    if rcfg.verify_behavior and not is_main and orig_addr > 0:
+                        extra_vecs: list[list[Any]] = []
+                        if rcfg.symbolic_seeds:
+                            if cached_sym_seeds is None:
+                                sym_res = discover_symbolic_seeds(
+                                    bp,
+                                    original_address=orig_addr,
+                                    reconstructed_c=code_body,
+                                    func_name=raw_clean,
+                                    max_paths=8,
+                                    max_steps=50,
+                                    timeout_seconds=5.0,
+                                )
+                                cached_sym_seeds = list(sym_res.seeds)
+                            extra_vecs.extend(cached_sym_seeds)
+                            sym_seed_count = len(cached_sym_seeds)
+                        behav_res = verify_function_behavior(
+                            bp,
+                            win_compile.output_binary,
+                            original_address=orig_addr,
+                            original_name=orig_name if not build_profile.is_stripped else None,
+                            recompiled_name=raw_clean,
+                            reconstructed_c=code_body,
+                            extra_vectors=extra_vecs or None,
+                            case_count=16,
+                        )
+                        # PCodeTrans + Basil causal trace-diff refinement whenever behavioral oracle diverges!
+                        if behav_res.status == "diverged":
+                            try:
+                                tr_diff = insitu_breakpoint_trace_diff(
+                                    bp,
+                                    win_compile.output_binary,
+                                    original_address=orig_addr,
+                                    recompiled_name=raw_clean,
+                                    reconstructed_c=code_body,
+                                    vectors=extra_vecs[:6] if extra_vecs else None,
+                                )
+                                if tr_diff.repair_hint:
+                                    behav_res.repair_hint = (behav_res.repair_hint + " | " + tr_diff.repair_hint).strip(" |")
+                            except Exception:
+                                pass
 
-            struct_score = sd_res.similarity if sd_res else 0.0
-            struct_verified = bool(sd_res and sd_res.verified)
-            if gb_dict and gb_dict.get("verified"):
-                struct_verified = True
-                struct_score = max(struct_score, float(gb_dict.get("structural_strength") or 0.0))
-
-            behav_status = behav_res.status if behav_res else ("deferred_to_cli" if is_main else "not_run")
-            behav_eq = bool(behav_res and behav_res.equivalent)
-
-            verification_caveats: list[str] = []
-            if link_stubs_used:
-                # Hard integrity invariant: link-stubbed artifacts MUST remain DRAFT!
-                struct_verified = False
-                behav_eq = False
-                behav_status = "stubbed_draft"
-                verification_caveats.append("link_stubs_used")
-
-            badge = compute_trust_badge(
-                compiled=compile_ok,
-                structural_verified=struct_verified,
-                structural_score=struct_score,
-                behavioral_equivalent=behav_eq,
-                behavioral_status=behav_status,
-                vuln_erasure_detected=bool(vuln_erasure.erased),
-                link_stubs_used=link_stubs_used,
-            )
-
-            rank_tuple, d_scalar = compute_d_score(
-                compiled=compile_ok and not link_stubs_used,
-                behavioral_equivalent=behav_eq,
-                behavioral_status=behav_status,
-                structural_verified=struct_verified,
-                structural_score=struct_score,
-                r2i_score=r2i_rep.score,
-                vuln_erasure_detected=vuln_erasure.erased,
-            )
-
-            sec_notes = parsed_obj.get("security_notes") if isinstance(parsed_obj.get("security_notes"), list) else []
-            cli_cases = parsed_obj.get("cli_test_cases") if isinstance(parsed_obj.get("cli_test_cases"), list) else []
-
-            rec = ReconstructedFunction(
-                original_name=orig_name,
-                original_address=orig_addr,
-                original_size=orig_size,
-                clean_name=raw_clean,
-                prototype=proto,
-                code=code_body,
-                raw_decompiled=raw_decomp,
-                summary=str(parsed_obj.get("summary") or ""),
-                is_main=is_main,
-                trust_badge=badge,
-                compiled=compile_ok,
-                link_stubs_used=link_stubs_used,
-                verification_caveats=verification_caveats,
-                winning_compiler=win_compile.candidate.compiler if (win_compile and compile_ok) else "",
-                winning_flags=list(win_compile.candidate.flags) if (win_compile and compile_ok) else [],
-                structural_score=struct_score,
-                structural_verified=struct_verified,
-                structural_backend="google_bindiff+native_structdiff" if gb_dict else "native_structdiff",
-                structural_detail=sd_res.as_dict() if sd_res else {},
-                google_bindiff=gb_dict,
-                behavioral_status=behav_status,
-                behavioral_equivalent=behav_eq,
-                behavioral_detail=behav_res.as_dict() if behav_res else {},
-                rounds_used=round_no_val,
-                model_used=model_used_name,
-                security_notes=sec_notes,
-                suggested_cli_cases=cli_cases,
-                callees=[str(c) for c in (fdict.get("callees") or [])],
-                strings=[str(s) for s in (fdict.get("strings") or [])],
-                r2i_score=r2i_rep.score,
-                d_score=d_scalar,
-                halstead_difficulty=halstead.difficulty,
-                halstead_tier=halstead.tier,
-                deflate_saved_pct=deflate_saved,
-                symbolic_seeds_count=sym_seed_count,
-                vuln_erasure_warnings=[w.as_dict() for w in vuln_erasure.warnings],
-                ddpf_fallback_used=ddpf_used,
-                skin_pass_applied=skin_applied,
-            )
-            return rec, rank_tuple, compile_err, sd_res, region_hint, behav_res, vuln_erasure, cand_src
-
-        for round_no in range(1, max(1, rcfg.max_rounds) + 1):
-            # Use complexity-routed primary model first; optionally escalate to specialist repair model on final retry
-            model_for_round = (
-                rcfg.repair_model
-                if (round_no == rcfg.max_rounds and round_no > 1 and rcfg.repair_model)
-                else (routed_model if round_no == 1 else rcfg.primary_model)
-            )
-            thinking_for_round = routed_thinking if round_no == 1 else rcfg.thinking
-            resp = None
-            try:
-                resp = _chat(
-                    conversation,
-                    model=model_for_round,
-                    thinking=thinking_for_round,
-                    temperature=0.1,
-                    max_tokens=16384,
+                vuln_erasure = (
+                    detect_vulnerability_erasure(raw_decomp, code_body)
+                    if rcfg.vuln_erasure_guard
+                    else VulnErasureReport(erased=False)
                 )
-            except _BudgetExceeded:
-                raise
-            except Exception as exc:
-                # One function's provider failure must not abort the whole project run.
-                ws.log("reconstruct", f"{orig_name} round={round_no}: AI request failed: {exc}")
-                if best_record is not None:
-                    break
-            # Without any AI candidate yet, evaluate the raw decompilation so the function still gets a record.
-            ai_text = resp.content if resp is not None else f"```c\n{raw_decomp}\n```"
-            if resp is not None:
-                conversation.append({"role": "assistant", "content": ai_text})
+                r2i_rep = compute_r2i_readability(code_body)
 
-            def _resolve_entry_clean_name(parsed_clean: str, code_hint: str) -> str:
-                if not is_main:
-                    return _sanitize_c_ident(parsed_clean or orig_name, f"reconstructed_fn_{idx}")
-                if build_profile.binary_format == "pe":
-                    # Preserve Windows PE GUI WinMain/wWinMain — never clobber to `main`!
-                    stripped_orig = orig_name.lstrip("_").split("@", 1)[0]
-                    if stripped_orig in {"WinMain", "wWinMain"}:
-                        return stripped_orig
-                    if parsed_clean in {"WinMain", "wWinMain"}:
-                        return parsed_clean
-                    m_win = re.search(r"\b(wWinMain|WinMain)\s*\(", code_hint or "")
-                    if m_win:
-                        return m_win.group(1)
-                    if parsed_clean:
-                        return _sanitize_c_ident(parsed_clean, "main")
-                    if stripped_orig in {"main", "wmain"}:
-                        return stripped_orig
-                    return _sanitize_c_ident(orig_name, "main")
-                return "main"
+                struct_score = sd_res.similarity if sd_res else 0.0
+                struct_verified = bool(sd_res and sd_res.verified)
+                if gb_dict and gb_dict.get("verified"):
+                    struct_verified = True
+                    struct_score = max(struct_score, float(gb_dict.get("structural_strength") or 0.0))
 
-            try:
-                parsed = extract_json_object(ai_text)
-            except Exception:
-                code_fb = extract_code_block(ai_text)
-                parsed = {
-                    "clean_name": _resolve_entry_clean_name("", code_fb or raw_decomp),
-                    "prototype": "",
-                    "types_and_structs": "",
-                    "code": code_fb,
-                    "summary": "",
-                    "security_notes": [],
-                    "test_vectors": [],
-                    "cli_test_cases": [],
-                }
+                behav_status = behav_res.status if behav_res else ("deferred_to_cli" if is_main else "not_run")
+                behav_eq = bool(behav_res and behav_res.equivalent)
 
-            raw_clean = _resolve_entry_clean_name(
-                str(parsed.get("clean_name") or ""),
-                str(parsed.get("code") or raw_decomp),
-            )
-            if not is_main and raw_clean in used_clean_names and raw_clean != orig_name:
-                raw_clean = f"{raw_clean}_{idx}"
+                verification_caveats: list[str] = []
+                if link_stubs_used:
+                    # Hard integrity invariant: link-stubbed artifacts MUST remain DRAFT!
+                    struct_verified = False
+                    behav_eq = False
+                    behav_status = "stubbed_draft"
+                    verification_caveats.append("link_stubs_used")
 
-            types_block = str(parsed.get("types_and_structs") or "")
-            code_body = _strip_leading_includes_and_dupes(str(parsed.get("code") or ""))
-            code_body = _ensure_non_static_definition(code_body, raw_clean)
-            if not code_body:
-                code_body = f"/* reconstruction empty for {orig_name} */\nvoid {raw_clean}(void) {{}}\n"
-            proto = _extract_prototype(code_body, raw_clean, fallback=str(parsed.get("prototype") or ""))
-
-            rec, rank, compile_err, sd_res, region_hint, behav_res, vuln_erasure, cand_src = _evaluate_candidate(
-                round_tag=f"r{round_no}",
-                round_no_val=round_no,
-                raw_clean=raw_clean,
-                types_block=types_block,
-                code_body=code_body,
-                proto=proto,
-                parsed_obj=parsed,
-                model_used_name=resp.model if resp is not None else "raw-decompilation",
-            )
-
-            if rank > best_rank:
-                best_rank = rank
-                best_record = rec
-                best_types = types_block
-                best_stage_file = cand_src
-
-            ws.log(
-                "reconstruct",
-                f"{orig_name}->{raw_clean} round={round_no}: compiled={rec.compiled} "
-                f"struct={rec.structural_score:.3f} r2i={rec.r2i_score:.2f} d_score={rec.d_score:.2f} "
-                f"behav={rec.behavioral_status} vuln_erased={bool(vuln_erasure and vuln_erasure.erased)} badge={rec.trust_badge}",
-            )
-
-            # Stop early ONLY when accuracy AND vulnerability preservation pass cleanly!
-            converged = rec.compiled and not (vuln_erasure and vuln_erasure.erased) and (
-                (rec.behavioral_equivalent and rec.structural_score >= min(0.55, rcfg.structural_threshold * 0.80))
-                or (rec.structural_verified and rec.behavioral_status != "diverged")
-            )
-            if converged or round_no >= rcfg.max_rounds:
-                break
-
-            repair_msg = _build_repair_prompt(
-                round_no=round_no + 1,
-                prev_code=code_body,
-                prev_clean_name=raw_clean,
-                compile_error=compile_err,
-                struct_diff=sd_res,
-                region_hint=region_hint,
-                behavior_res=behav_res,
-                vuln_erasure=vuln_erasure,
-            )
-            conversation.append({"role": "user", "content": repair_msg})
-
-        assert best_record is not None
-
-        # CoDe-R Dynamic Dual-Path Fallback (DDPF, IJCNN '26):
-        # If aggressive idiomatic reconstruction failed to compile, run a single
-        # conservative syntax-minimal decompiler cleanup pass so the project still builds!
-        if rcfg.ddpf_fallback and not best_record.compiled and raw_decomp.strip():
-            _emit(f"    [DDPF fallback] Aggressive rewrite failed to compile for {orig_name}; running conservative Path B...")
-            ddpf_prompt = (
-                f"CONSERVATIVE FALLBACK MODE (DDPF) — Your previous idiomatic reconstruction of `{orig_name}` "
-                f"failed to compile. Emit a MINIMAL, CONSERVATIVE, GUARANTEED-COMPILING C99 translation of the "
-                f"decompiled code below: preserve original control flow and structure closely, replace ONLY "
-                f"non-standard Ghidra/IDA types (`undefined4`->`uint32_t`, `ulonglong`->`uint64_t`, `byte`->`uint8_t`), "
-                f"strip stack canary checks, use function name `{best_record.clean_name}`, and make it compile cleanly "
-                f"against `reconstructed_types.h`.\n\n"
-                + "### Shared `reconstructed_types.h`\n```c\n" + header_state.render_header() + "\n```\n\n"
-                + "### Raw Decompilation\n" + wrap_untrusted_binary_context("decompiled_ddpf", prepared_decomp)
-            )
-            try:
-                fb_resp = _chat(
-                    [
-                        {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
-                        {"role": "user", "content": ddpf_prompt},
-                    ],
-                    model=rcfg.repair_model or rcfg.primary_model,
-                    thinking=rcfg.thinking,
-                    temperature=0.05,
-                    max_tokens=16384,
+                badge = compute_trust_badge(
+                    compiled=compile_ok,
+                    structural_verified=struct_verified,
+                    structural_score=struct_score,
+                    behavioral_equivalent=behav_eq,
+                    behavioral_status=behav_status,
+                    vuln_erasure_detected=bool(vuln_erasure.erased),
+                    link_stubs_used=link_stubs_used,
                 )
+
+                rank_tuple, d_scalar = compute_d_score(
+                    compiled=compile_ok and not link_stubs_used,
+                    behavioral_equivalent=behav_eq,
+                    behavioral_status=behav_status,
+                    structural_verified=struct_verified,
+                    structural_score=struct_score,
+                    r2i_score=r2i_rep.score,
+                    vuln_erasure_detected=vuln_erasure.erased,
+                )
+
+                sec_notes = parsed_obj.get("security_notes") if isinstance(parsed_obj.get("security_notes"), list) else []
+                cli_cases = parsed_obj.get("cli_test_cases") if isinstance(parsed_obj.get("cli_test_cases"), list) else []
+
+                rec = ReconstructedFunction(
+                    original_name=orig_name,
+                    original_address=orig_addr,
+                    original_size=orig_size,
+                    clean_name=raw_clean,
+                    prototype=proto,
+                    code=code_body,
+                    raw_decompiled=raw_decomp,
+                    summary=str(parsed_obj.get("summary") or ""),
+                    is_main=is_main,
+                    trust_badge=badge,
+                    compiled=compile_ok,
+                    link_stubs_used=link_stubs_used,
+                    verification_caveats=verification_caveats,
+                    winning_compiler=win_compile.candidate.compiler if (win_compile and compile_ok) else "",
+                    winning_flags=list(win_compile.candidate.flags) if (win_compile and compile_ok) else [],
+                    structural_score=struct_score,
+                    structural_verified=struct_verified,
+                    structural_backend="google_bindiff+native_structdiff" if gb_dict else "native_structdiff",
+                    structural_detail=sd_res.as_dict() if sd_res else {},
+                    google_bindiff=gb_dict,
+                    behavioral_status=behav_status,
+                    behavioral_equivalent=behav_eq,
+                    behavioral_detail=behav_res.as_dict() if behav_res else {},
+                    rounds_used=round_no_val,
+                    model_used=model_used_name,
+                    security_notes=sec_notes,
+                    suggested_cli_cases=cli_cases,
+                    callees=[str(c) for c in (fdict.get("callees") or [])],
+                    strings=[str(s) for s in (fdict.get("strings") or [])],
+                    r2i_score=r2i_rep.score,
+                    d_score=d_scalar,
+                    halstead_difficulty=halstead.difficulty,
+                    halstead_tier=halstead.tier,
+                    deflate_saved_pct=deflate_saved,
+                    symbolic_seeds_count=sym_seed_count,
+                    vuln_erasure_warnings=[w.as_dict() for w in vuln_erasure.warnings],
+                    ddpf_fallback_used=ddpf_used,
+                    skin_pass_applied=skin_applied,
+                )
+                return rec, rank_tuple, compile_err, sd_res, region_hint, behav_res, vuln_erasure, cand_src
+
+            for round_no in range(1, max(1, rcfg.max_rounds) + 1):
+                # Use complexity-routed primary model first; optionally escalate to specialist repair model on final retry
+                model_for_round = (
+                    rcfg.repair_model
+                    if (round_no == rcfg.max_rounds and round_no > 1 and rcfg.repair_model)
+                    else (routed_model if round_no == 1 else rcfg.primary_model)
+                )
+                thinking_for_round = routed_thinking if round_no == 1 else rcfg.thinking
+                resp = None
                 try:
-                    fb_parsed = extract_json_object(fb_resp.content)
-                except Exception:
-                    fb_parsed = {"code": extract_code_block(fb_resp.content)}
-                fb_code = _ensure_non_static_definition(
-                    _strip_leading_includes_and_dupes(str(fb_parsed.get("code") or "")),
-                    best_record.clean_name,
-                )
-                if fb_code:
-                    fb_types = str(fb_parsed.get("types_and_structs") or "")
-                    fb_proto = _extract_prototype(fb_code, best_record.clean_name, fallback=best_record.prototype)
-                    fb_rec, fb_rank, *_rest, fb_src = _evaluate_candidate(
-                        round_tag="ddpf",
-                        round_no_val=best_record.rounds_used + 1,
-                        raw_clean=best_record.clean_name,
-                        types_block=fb_types,
-                        code_body=fb_code,
-                        proto=fb_proto,
-                        parsed_obj=fb_parsed,
-                        model_used_name=fb_resp.model,
-                        ddpf_used=True,
+                    resp = _chat(
+                        conversation,
+                        model=model_for_round,
+                        thinking=thinking_for_round,
+                        temperature=0.1,
+                        max_tokens=rcfg.max_output_tokens,
                     )
-                    if fb_rank > best_rank:
-                        best_rank = fb_rank
-                        best_record = fb_rec
-                        best_types = fb_types
-                        best_stage_file = fb_src
-                        ws.log("reconstruct", f"DDPF fallback rescued {orig_name}->{best_record.clean_name}: compiled={best_record.compiled}")
-            except _BudgetExceeded:
-                raise
-            except Exception as exc:
-                ws.log("reconstruct", f"DDPF fallback skipped for {orig_name}: {exc}")
+                except _BudgetExceeded:
+                    raise
+                except Exception as exc:
+                    # One function's provider failure must not abort the whole project run.
+                    ws.log("reconstruct", f"{orig_name} round={round_no}: AI request failed: {exc}")
+                    if best_record is not None:
+                        break
+                # Without any AI candidate yet, evaluate the raw decompilation so the function still gets a record.
+                ai_text = resp.content if resp is not None else f"```c\n{raw_decomp}\n```"
+                if resp is not None:
+                    conversation.append({"role": "assistant", "content": ai_text})
 
-        # SK2Decompile-inspired naming pass with token checks and binary-backed retesting.
-        if rcfg.two_phase_skin and best_record.behavioral_equivalent and best_record.r2i_score < 0.72:
-            skin_prompt = (
-                f"PHASE-2 IDENTIFIER NAMING — The verified C function `{best_record.clean_name}` "
-                f"already compiles and passes verification, but still has readability artifacts (R2I={best_record.r2i_score:.2f}). "
-                f"Rename ONLY meaningless local variables/parameters (`uVar1`, `param_1`, `local_*`, `v1`, `a1`) to clear "
-                f"descriptive snake_case names and add concise explanatory comments. "
-                f"STRICT INVARIANTS: Keep the EXACT same function name `{best_record.clean_name}`, signature, control flow "
-                f"(`if`/`for`/`while`/`switch`/`return` counts), external function calls, numeric constants, and string literals!\n\n"
-                f"```c\n{best_record.code}\n```\n"
-                "Return the JSON object with the exact same schema."
-            )
-            try:
-                sk_resp = _chat(
-                    [
-                        {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
-                        {"role": "user", "content": skin_prompt},
-                    ],
-                    model=rcfg.reviewer_model or rcfg.primary_model,
-                    thinking="medium",
-                    temperature=0.05,
-                    max_tokens=12288,
+                def _resolve_entry_clean_name(parsed_clean: str, code_hint: str) -> str:
+                    if not is_main:
+                        return _sanitize_c_ident(parsed_clean or orig_name, f"reconstructed_fn_{idx}")
+                    if build_profile.binary_format == "pe":
+                        # Preserve Windows PE GUI WinMain/wWinMain — never clobber to `main`!
+                        stripped_orig = orig_name.lstrip("_").split("@", 1)[0]
+                        if stripped_orig in {"WinMain", "wWinMain"}:
+                            return stripped_orig
+                        if parsed_clean in {"WinMain", "wWinMain"}:
+                            return parsed_clean
+                        m_win = re.search(r"\b(wWinMain|WinMain)\s*\(", code_hint or "")
+                        if m_win:
+                            return m_win.group(1)
+                        if parsed_clean:
+                            return _sanitize_c_ident(parsed_clean, "main")
+                        if stripped_orig in {"main", "wmain"}:
+                            return stripped_orig
+                        return _sanitize_c_ident(orig_name, "main")
+                    return "main"
+
+                try:
+                    parsed = extract_json_object(ai_text)
+                except Exception:
+                    code_fb = extract_code_block(ai_text)
+                    parsed = {
+                        "clean_name": _resolve_entry_clean_name("", code_fb or raw_decomp),
+                        "prototype": "",
+                        "types_and_structs": "",
+                        "code": code_fb,
+                        "summary": "",
+                        "security_notes": [],
+                        "test_vectors": [],
+                        "cli_test_cases": [],
+                    }
+
+                raw_clean = _resolve_entry_clean_name(
+                    str(parsed.get("clean_name") or ""),
+                    str(parsed.get("code") or raw_decomp),
+                )
+                if not is_main and raw_clean != orig_name and not _reserve_name(raw_clean, idx):
+                    raw_clean = f"{raw_clean}_{idx}"
+
+                types_block = str(parsed.get("types_and_structs") or "")
+                code_body = _strip_leading_includes_and_dupes(str(parsed.get("code") or ""))
+                code_body = _ensure_non_static_definition(code_body, raw_clean)
+                if not code_body:
+                    code_body = f"/* reconstruction empty for {orig_name} */\nvoid {raw_clean}(void) {{}}\n"
+                proto = _extract_prototype(code_body, raw_clean, fallback=str(parsed.get("prototype") or ""))
+
+                rec, rank, compile_err, sd_res, region_hint, behav_res, vuln_erasure, cand_src = _evaluate_candidate(
+                    round_tag=f"r{round_no}",
+                    round_no_val=round_no,
+                    raw_clean=raw_clean,
+                    types_block=types_block,
+                    code_body=code_body,
+                    proto=proto,
+                    parsed_obj=parsed,
+                    model_used_name=resp.model if resp is not None else "raw-decompilation",
+                )
+
+                if rank > best_rank:
+                    best_rank = rank
+                    best_record = rec
+                    best_types = types_block
+                    best_stage_file = cand_src
+
+                ws.log(
+                    "reconstruct",
+                    f"{orig_name}->{raw_clean} round={round_no}: compiled={rec.compiled} "
+                    f"struct={rec.structural_score:.3f} r2i={rec.r2i_score:.2f} d_score={rec.d_score:.2f} "
+                    f"behav={rec.behavioral_status} vuln_erased={bool(vuln_erasure and vuln_erasure.erased)} badge={rec.trust_badge}",
+                )
+
+                # Stop early ONLY when accuracy AND vulnerability preservation pass cleanly!
+                converged = rec.compiled and not (vuln_erasure and vuln_erasure.erased) and (
+                    (rec.behavioral_equivalent and rec.structural_score >= min(0.55, rcfg.structural_threshold * 0.80))
+                    or (rec.structural_verified and rec.behavioral_status != "diverged")
+                )
+                if converged or round_no >= rcfg.max_rounds:
+                    break
+
+                repair_msg = _build_repair_prompt(
+                    round_no=round_no + 1,
+                    prev_code=code_body,
+                    prev_clean_name=raw_clean,
+                    compile_error=compile_err,
+                    struct_diff=sd_res,
+                    region_hint=region_hint,
+                    behavior_res=behav_res,
+                    vuln_erasure=vuln_erasure,
+                )
+                conversation.append({"role": "user", "content": repair_msg})
+
+            assert best_record is not None
+
+            # CoDe-R Dynamic Dual-Path Fallback (DDPF, IJCNN '26):
+            # If aggressive idiomatic reconstruction failed to compile, run a single
+            # conservative syntax-minimal decompiler cleanup pass so the project still builds!
+            if rcfg.ddpf_fallback and not best_record.compiled and raw_decomp.strip():
+                _emit(f"    [DDPF fallback] Aggressive rewrite failed to compile for {orig_name}; running conservative Path B...")
+                ddpf_prompt = (
+                    f"CONSERVATIVE FALLBACK MODE (DDPF) — Your previous idiomatic reconstruction of `{orig_name}` "
+                    f"failed to compile. Emit a MINIMAL, CONSERVATIVE, GUARANTEED-COMPILING C99 translation of the "
+                    f"decompiled code below: preserve original control flow and structure closely, replace ONLY "
+                    f"non-standard Ghidra/IDA types (`undefined4`->`uint32_t`, `ulonglong`->`uint64_t`, `byte`->`uint8_t`), "
+                    f"strip stack canary checks, use function name `{best_record.clean_name}`, and make it compile cleanly "
+                    f"against `reconstructed_types.h`.\n\n"
+                    + "### Shared `reconstructed_types.h`\n```c\n" + header_state.render_header() + "\n```\n\n"
+                    + "### Raw Decompilation\n" + wrap_untrusted_binary_context("decompiled_ddpf", prepared_decomp)
                 )
                 try:
-                    sk_parsed = extract_json_object(sk_resp.content)
-                except Exception:
-                    sk_parsed = {"code": extract_code_block(sk_resp.content)}
-                sk_code = _ensure_non_static_definition(
-                    _strip_leading_includes_and_dupes(str(sk_parsed.get("code") or "")),
-                    best_record.clean_name,
-                )
-                if sk_code:
-                    mssc = mssc_semantic_check(best_record.code, sk_code)
-                    if mssc.preserved:
-                        sk_proto = _extract_prototype(sk_code, best_record.clean_name, fallback=best_record.prototype)
-                        sk_rec, sk_rank, *_rest2, sk_src = _evaluate_candidate(
-                            round_tag="skin",
+                    fb_resp = _chat(
+                        [
+                            {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
+                            {"role": "user", "content": ddpf_prompt},
+                        ],
+                        model=rcfg.repair_model or rcfg.primary_model,
+                        thinking=rcfg.thinking,
+                        temperature=0.05,
+                        max_tokens=rcfg.max_output_tokens,
+                    )
+                    try:
+                        fb_parsed = extract_json_object(fb_resp.content)
+                    except Exception:
+                        fb_parsed = {"code": extract_code_block(fb_resp.content)}
+                    fb_code = _ensure_non_static_definition(
+                        _strip_leading_includes_and_dupes(str(fb_parsed.get("code") or "")),
+                        best_record.clean_name,
+                    )
+                    if fb_code:
+                        fb_types = str(fb_parsed.get("types_and_structs") or "")
+                        fb_proto = _extract_prototype(fb_code, best_record.clean_name, fallback=best_record.prototype)
+                        fb_rec, fb_rank, *_rest, fb_src = _evaluate_candidate(
+                            round_tag="ddpf",
                             round_no_val=best_record.rounds_used + 1,
                             raw_clean=best_record.clean_name,
-                            types_block=best_types,
-                            code_body=sk_code,
-                            proto=sk_proto,
-                            parsed_obj=sk_parsed,
-                            model_used_name=sk_resp.model,
-                            skin_applied=True,
+                            types_block=fb_types,
+                            code_body=fb_code,
+                            proto=fb_proto,
+                            parsed_obj=fb_parsed,
+                            model_used_name=fb_resp.model,
+                            ddpf_used=True,
                         )
-                        if sk_rec.behavioral_equivalent and sk_rank >= best_rank and sk_rec.r2i_score > best_record.r2i_score:
-                            best_rank = sk_rank
-                            best_record = sk_rec
-                            best_stage_file = sk_src
-                            ws.log("reconstruct", f"SK2Decompile skin pass improved R2I on {best_record.clean_name}: {sk_rec.r2i_score:.2f}")
-                    else:
-                        ws.log("reconstruct", f"MSSC rejected Phase-2 skin on {best_record.clean_name}: {mssc.diffs}")
-            except _BudgetExceeded:
-                raise
-            except Exception as exc:
-                ws.log("reconstruct", f"Phase-2 skin skipped for {best_record.clean_name}: {exc}")
+                        if fb_rank > best_rank:
+                            best_rank = fb_rank
+                            best_record = fb_rec
+                            best_types = fb_types
+                            best_stage_file = fb_src
+                            ws.log("reconstruct", f"DDPF fallback rescued {orig_name}->{best_record.clean_name}: compiled={best_record.compiled}")
+                except _BudgetExceeded:
+                    raise
+                except Exception as exc:
+                    ws.log("reconstruct", f"DDPF fallback skipped for {orig_name}: {exc}")
 
-        prev_journal_key = _commit_function(idx, orig_name, best_record, best_types, journal_key)
+            # SK2Decompile-inspired naming pass with token checks and binary-backed retesting.
+            if rcfg.two_phase_skin and best_record.behavioral_equivalent and best_record.r2i_score < 0.72:
+                skin_prompt = (
+                    f"PHASE-2 IDENTIFIER NAMING — The verified C function `{best_record.clean_name}` "
+                    f"already compiles and passes verification, but still has readability artifacts (R2I={best_record.r2i_score:.2f}). "
+                    f"Rename ONLY meaningless local variables/parameters (`uVar1`, `param_1`, `local_*`, `v1`, `a1`) to clear "
+                    f"descriptive snake_case names and add concise explanatory comments. "
+                    f"STRICT INVARIANTS: Keep the EXACT same function name `{best_record.clean_name}`, signature, control flow "
+                    f"(`if`/`for`/`while`/`switch`/`return` counts), external function calls, numeric constants, and string literals!\n\n"
+                    f"```c\n{best_record.code}\n```\n"
+                    "Return the JSON object with the exact same schema."
+                )
+                try:
+                    sk_resp = _chat(
+                        [
+                            {"role": "system", "content": _RECONSTRUCT_SYSTEM_PROMPT},
+                            {"role": "user", "content": skin_prompt},
+                        ],
+                        model=rcfg.reviewer_model or rcfg.primary_model,
+                        thinking="medium",
+                        temperature=0.05,
+                        max_tokens=12288,
+                    )
+                    try:
+                        sk_parsed = extract_json_object(sk_resp.content)
+                    except Exception:
+                        sk_parsed = {"code": extract_code_block(sk_resp.content)}
+                    sk_code = _ensure_non_static_definition(
+                        _strip_leading_includes_and_dupes(str(sk_parsed.get("code") or "")),
+                        best_record.clean_name,
+                    )
+                    if sk_code:
+                        mssc = mssc_semantic_check(best_record.code, sk_code)
+                        if mssc.preserved:
+                            sk_proto = _extract_prototype(sk_code, best_record.clean_name, fallback=best_record.prototype)
+                            sk_rec, sk_rank, *_rest2, sk_src = _evaluate_candidate(
+                                round_tag="skin",
+                                round_no_val=best_record.rounds_used + 1,
+                                raw_clean=best_record.clean_name,
+                                types_block=best_types,
+                                code_body=sk_code,
+                                proto=sk_proto,
+                                parsed_obj=sk_parsed,
+                                model_used_name=sk_resp.model,
+                                skin_applied=True,
+                            )
+                            if sk_rec.behavioral_equivalent and sk_rank >= best_rank and sk_rec.r2i_score > best_record.r2i_score:
+                                best_rank = sk_rank
+                                best_record = sk_rec
+                                best_stage_file = sk_src
+                                ws.log("reconstruct", f"SK2Decompile skin pass improved R2I on {best_record.clean_name}: {sk_rec.r2i_score:.2f}")
+                        else:
+                            ws.log("reconstruct", f"MSSC rejected Phase-2 skin on {best_record.clean_name}: {mssc.diffs}")
+                except _BudgetExceeded:
+                    raise
+                except Exception as exc:
+                    ws.log("reconstruct", f"Phase-2 skin skipped for {best_record.clean_name}: {exc}")
 
-        _emit(
-            f"    -> [{best_record.trust_badge}] {best_record.clean_name} "
-            f"(struct={best_record.structural_score:.3f}, r2i={best_record.r2i_score:.2f}, "
-            f"d_score={best_record.d_score:.2f}, behav={best_record.behavioral_status}, rounds={best_record.rounds_used})"
-        )
+            return ("done", best_record, best_types)
+
+
+    # Wave scheduler: functions whose callees are all committed run together (bottom-up order is
+    # kept), then commit in their original order. parallel_functions=1 reproduces the serial run.
+    app_names = {str(f.get("name") or "") for f in ordered_funcs}
+    done_names: set[str] = set()
+    pending = list(enumerate(ordered_funcs, 1))
+    width = max(1, int(getattr(rcfg, "parallel_functions", 1) or 1))
+    while pending:
+        budget_reason = _budget_exceeded()
+        if budget_reason:
+            ws.log("reconstruct", f"Budget exhausted ({budget_reason}); stopping with incomplete status")
+            _emit(f"[budget] stopped after {len(ordered_funcs) - len(pending)} function(s): {budget_reason}")
+            break
+        if width == 1:
+            wave = [pending[0]]
+        else:
+            ready = [
+                item for item in pending
+                if all(str(c) in done_names or str(c) not in app_names or str(c) == str(item[1].get("name"))
+                       for c in (item[1].get("callees") or []))
+            ]
+            wave = (ready or [pending[0]])[:width]
+        keys = [_journal_key(target_sha, f, rcfg, prev_journal_key) for _, f in wave]
+        if len(wave) == 1:
+            outcomes = [_reconstruct_one(wave[0][0], wave[0][1], keys[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix="recon") as pool:
+                futures = [pool.submit(_reconstruct_one, idx, f, k) for (idx, f), k in zip(wave, keys)]
+                outcomes = [fut.result() for fut in futures]
+        for (idx, f), key, (kind, record, types_block) in zip(wave, keys, outcomes):
+            orig = str(f.get("name") or f"func_{idx}")
+            prev_journal_key = _commit_function(idx, orig, record, types_block, key)
+            done_names.add(orig)
+            if kind == "resumed":
+                resumed_count += 1
+                _emit(f"    -> [{record.trust_badge}] {record.clean_name} (resumed from journal)")
+            else:
+                _emit(
+                    f"    -> [{record.trust_badge}] {record.clean_name} "
+                    f"(struct={record.structural_score:.3f}, r2i={record.r2i_score:.2f}, "
+                    f"d_score={record.d_score:.2f}, behav={record.behavioral_status}, rounds={record.rounds_used})"
+                )
+        done_ids = {idx for idx, _ in wave}
+        pending = [item for item in pending if item[0] not in done_ids]
 
     # Step 5: Assemble the complete clean reconstructed project (BinStruct module clustering)
     _emit("[5/6] Assembling clean reconstructed project & running whole-binary verification...")
@@ -2690,7 +2749,7 @@ def reconstruct_binary(
                         model=rcfg.reviewer_model or rcfg.primary_model,
                         thinking=rcfg.thinking,
                         temperature=0.1,
-                        max_tokens=16384,
+                        max_tokens=rcfg.max_output_tokens,
                     )
                     try:
                         rep_parsed = extract_json_object(rep_resp.content)

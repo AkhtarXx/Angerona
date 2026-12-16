@@ -326,6 +326,64 @@ def almond_obfuscation_triage(
     )
 
 
+_CASE_RE = re.compile(r"\bcase\s+(?:0x[0-9a-fA-F]+|\d+|'[^']+')\s*:")
+_LOOP_HEAD_RE = re.compile(r"\b(?:while\s*\(|for\s*\(|do\s*\{)")
+
+
+def _loop_calls(code: str, callee: str) -> bool:
+    """True if a loop in ``code`` is driven by ``callee``'s return value.
+
+    Matches ``while (callee(...))`` and ``do { r = callee(...); } while (r ...)``:
+    an interpreter step returns "keep running". A plain call inside a loop
+    (MFC message pumps, list walks) is not enough.
+    """
+    c = re.escape(callee)
+    return bool(
+        re.search(r"while\s*\(\s*!?\s*(?:\(\w+\)\s*)?" + c + r"\s*\(", code)
+        or re.search(r"(\w+)\s*=\s*(?:\(\w+\)\s*)?" + c + r"\s*\([^;]*\);\s*\}\s*while\s*\([^)]*\b\1\b", code)
+    )
+
+
+def interprocedural_vm_dispatchers(
+    functions: list[dict[str, Any]], *, max_depth: int = 3,
+) -> dict[str, str]:
+    """Single-step VM handlers whose fetch/dispatch loop lives in a caller.
+
+    Per-function triage misses ``step(vm) { switch (op) {...} }`` driven by
+    ``do { step(vm); } while (running);`` one or more frames up (Google CTF 2025
+    ``multiarch``). Returns ``{handler_name: loop_function_name}``.
+    """
+    by_name = {str(f.get("name")): f for f in functions if f.get("name")}
+    found: dict[str, str] = {}
+    for name, fn in by_name.items():
+        code = str(fn.get("decompiled") or "")
+        cases = len(_CASE_RE.findall(code))
+        # Opcode switch that reads bytecode; 8+ cases keeps small state machines out.
+        if cases < 8 or not _VM_FETCH_PATTERN_RE.search(code):
+            continue
+        if _LOOP_HEAD_RE.search(code):
+            continue  # in-function loop: already covered by almond_obfuscation_triage
+        frontier, seen = [name], {name}
+        for _ in range(max_depth):
+            nxt: list[str] = []
+            for child in frontier:
+                for caller in by_name.get(child, {}).get("callers") or []:
+                    caller = str(caller)
+                    if caller in seen or caller not in by_name:
+                        continue
+                    seen.add(caller)
+                    if _loop_calls(str(by_name[caller].get("decompiled") or ""), child):
+                        found[name] = caller
+                        break
+                    nxt.append(caller)
+                if name in found:
+                    break
+            if name in found or not nxt:
+                break
+            frontier = nxt
+    return found
+
+
 # --------------------------------------------------------------------------- #
 # 2. CaDeCFF / Baek & Lee (IEEE TSE'26) Control-Flow Un-Flattener
 # --------------------------------------------------------------------------- #

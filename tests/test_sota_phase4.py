@@ -160,7 +160,7 @@ def test_indirect_flow_recovery_pointer_tables():
         assert isinstance(t, FunctionPointerTable)
 
 
-@pytest.mark.skipif(not load_config().ghidra_ready()[0], reason="Ghidra/JDK installation unavailable")
+@pytest.mark.skipif(not (CRACKME.is_file() and load_config().ghidra_ready()[0]), reason="Ghidra/JDK or built crackme sample unavailable")
 def test_cli_cfg_build():
     cmd = [
         sys.executable, "-m", "src.cli", "sota-analyze", str(CRACKME),
@@ -180,7 +180,7 @@ def test_cli_cfg_build():
     assert (workspace / "raw" / "cfgs.json").exists()
 
 
-@pytest.mark.skipif(not load_config().ghidra_ready()[0], reason="Ghidra/JDK installation unavailable")
+@pytest.mark.skipif(not (CRACKME.is_file() and load_config().ghidra_ready()[0]), reason="Ghidra/JDK or built crackme sample unavailable")
 def test_cli_stack_frames():
     cmd = [
         sys.executable, "-m", "src.cli", "sota-analyze", str(CRACKME),
@@ -209,7 +209,7 @@ def test_cli_gadget_find():
     assert "ret" in out
 
 
-@pytest.mark.skipif(not load_config().ghidra_ready()[0], reason="Ghidra/JDK installation unavailable")
+@pytest.mark.skipif(not (CRACKME.is_file() and load_config().ghidra_ready()[0]), reason="Ghidra/JDK or built crackme sample unavailable")
 def test_cli_indirect_flow():
     cmd = [
         sys.executable, "-m", "src.cli", "sota-analyze", str(CRACKME),

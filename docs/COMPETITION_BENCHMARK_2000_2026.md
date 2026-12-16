@@ -103,3 +103,65 @@ All 21 downloaded competition artifacts were re-verified live on Linux/WSL (`ang
 2. **Large Compose/R8 Android APK Latency (`UFO`, `Oxidized Intentions`)**: APKs with >10,000 framework classes still spend >180s inside pre-JADX `apktool`/Smali generation. Adding a fast-triage ordering (run JADX with user-package filtering first, make full Smali extraction lazy/opt-in, and stage temp directories on native ext4 under WSL) will bring 12k-class APKs under 2 minutes.
 3. **Interprocedural Single-Step VM Dispatchers (`multiarch`) & Jump-Table Recovery (`Tigress`)**: Extending `almond_obfuscation_triage` to catch single-step opcode switches invoked inside an outer caller dispatch loop, plus read-only jump-table recovery (`--assert readonly`) and scoped Unicorn constant folding, will close remaining VM obfuscation gaps.
 4. **Optional External Lifters & Live AI Reconstruction**: Pure-Python lanes now cleanly unpack `.NET 8` bundles (`ThreatInvaders.dll`), classic `.NET` metadata (`Challenge1.exe`), and Flutter/Dart AOT snapshots (`rev-fluffy`), while full C# method bodies and Dart AOT pseudocode require optional external tools (`ilspycmd`, `blutter`) on `PATH`. Live LLM-backed `reconstruct` naming/type-propagation on stripped MSVC C++ (`untitled-encore.exe`) remains an optional provider-backed workflow.
+
+---
+
+## 6. Gap Closure Pass (Dec 15, 2026, `feature/close-benchmark-gaps`)
+
+Re-measured on the same real targets (Windows 11 host, IDA Pro 9.1 + Ghidra 12.1.3 / JDK 21).
+
+| Gap | Root cause found | Fix | Measured result |
+|---|---|---|---|
+| **IDA Pro never used** | `vendor/ida-mcp-venv` was never provisioned, so `ida_ready()` failed and work fell to Ghidra; `--functions` was silently dropped for IDA (`IdaEngine.analyze` had no `target_functions`); Android native triage hard-coded `GhidraEngine` | Provisioned venv; `ida_dump.py full <max> <targets>` + `IdaEngine.analyze(target_functions=)` (own cache tag); Android native triage now IDA first, Ghidra fallback | `analyze --decompile --functions main.a,main.b` on FLARE-On 11 `checksum.exe` runs on **IDA** (1,774 fns, Hex-Rays C for exactly the targets) |
+| **Ghidra broken on Windows** | `find_java_home()` returned `JAVA_HOME`=JDK 17 without a version check although JDK 21 was installed | Prefer a JDK 21+; fall back to the old one only so the error can name it | `status`: Ghidra `ready: true` |
+| **1. Selective Go / large-binary Ghidra** | `--functions` still ran full auto-analysis first; **and** on Windows `cmd` splits `a,b,c` so `REDump.java` only saw the first target (every multi-target run decompiled 1 function) | Address-only targets import with `-noanalysis` into a separate `__sel` project; `REDump.java` joins `args[3..]`; loader-symbol functions with no code get disassembled + `fixupFunctionBody` | `checksum.exe` 3 Go targets: **52.5 s, 3/3** (full analysis: 322.7 s, 1/3). SekaiCTF 2023 `genshin`: **63.8 s, 5/5** under the 120 s cap (before: timeout) |
+| **3. Interprocedural VM (`multiarch`)** | Opcode `switch` lives in a step function with no loop; the loop is 2 frames up (`main: do { r = select(vm); } while (r)`) | `interprocedural_vm_dispatchers()`: >=8-case switch + bytecode fetch, caller chain up to 3 frames, loop driven by that callee's return value; wired into `reconstruct` hints | `multiarch`: **both VMs found** (`FUN_00101a56`, `FUN_00102052` -> loop in `FUN_00102f5e`). **0 false positives** on 19 other real dumps incl. 21,982-function IDM (first draft had 34 there) |
+| **Custom zlib installers (IDM 6.43 setup)** | 99% of the file is a PE overlay of "small header + raw zlib stream" members; no carver for that, and `analyze-any` never routed plain PEs; carved members were also written beside the input, ignoring `--out` | `carve_zlib_streams()` (RFC 1950 header check + full inflate with Adler-32 match + bomb cap) on PE overlays >= 64 KiB; `route(out_dir=)` honoured by `analyze-any --out` | `idman643build20.exe`: **188 streams, 99.86% of overlay, 13.6 s**; main program carved with SHA-256 identical to the runtime-dropped `IDM5.tmp`; 0 streams from random data |
+| **JADX on Windows** | Only `bin/jadx` (POSIX script) or PATH were tried; `.bat` is refused | Vendored `vendor/jadx-*/lib/jadx-*-all.jar` runs as `java -cp <jar> jadx.cli.JadxCLI` | Pending tool install |
+| **2. Large Compose APK latency** | Not re-measured: `apktool` is no longer installed on this host or in WSL | Pending tool install | Open |
+| **4. Full C# / Dart bodies** | `ilspycmd` (needs .NET SDK; host has runtime only) and `blutter` (no binary releases, must be built) not installed | Bridges exist (`dotnet_singlefile.py`, `flutter_dart_aot.py`) | Open |
+
+### 6.1 Agent toolset upgrade and live agent test (Dec 16, 2026)
+
+New agent-facing MCP tools (served by both the Ghidra server and the IDA proxy): `triage_target`,
+`detect_compiler`, `unpack_target`, `go_summary`, `dotnet_unpack`, `pyinstaller_extract`,
+`pyc_decompile`, `flutter_inspect`, `obfuscation_triage` (Ghidra mode), `read_bytes` (file-backed
+bytes, C strings and Go string headers at a virtual address), and an investigation ledger
+(`record_unknown` / `resolve_unknown` / `list_unknowns`). Every result carries an `evidence_id`
+(journalled per target) and identical repeated calls are flagged so agents change approach.
+Supervisor/worker/reviewer prompts carry the method in `skill/angerona-re-methodology/SKILL.md`
+(triage and route by runtime, hypothesis/evidence/decision per stage, two independent evidences
+for "validated", unknowns instead of guesses).
+
+Fixes found by running it for real: Codex rejected every MCP call under `--ask-for-approval never`
+until the server sets `default_tools_approval_mode="approve"` (also fixed in the worker runtime);
+`decompile_function` hit a 180 s wall cap and a whole-binary Go auto-analysis, now replaced by
+name -> address -> selective decompile (`main.main` 99 s); IDA staging exceeded Windows MAX_PATH;
+concurrent IDA runs collided on shared `.partial` log names.
+
+**Live test:** Codex (ChatGPT subscription, `xhigh`) with only the angerona MCP server, FLARE-On 11
+`checksum.exe`, objective "what does it check, how is the input derived, what is written".
+Result in one run, target never executed, 0 tool errors: full check chain (addition quiz ->
+hex checksum -> XChaCha20-Poly1305 key/nonce -> SHA-256 check -> `Base64(input XOR "FlareOn2024")`),
+derived checksum `7fd7dd1d0e95...e3825dd`, ciphertext pulled with `read_bytes` and decrypted offline
+(Poly1305 authenticates, plaintext SHA-256 equals the checksum), payload identified as the
+1403x920 flag JPEG. The derived checksum was re-derived independently outside the agent.
+
+**Live test 2 (custom VM):** same setup on Google CTF 2025 `multiarch` + `crackme.masm`. The first
+run recovered the whole VM (StackVM at `0x101a56`, RegVM at `0x102052`, per-PC bitmap selector at
+`0x1029d1`, `MASM` segment format, opcode tables) but could not read the bytecode: the pinned-target
+scope refused the sibling data file. Added `--companion` / `ANGERONA_TARGET_COMPANIONS` (explicitly
+declared data files) and raw-offset reads in `read_bytes`. The second run decoded the bytecode and
+derived all three answers (`2405061754`, `BTaaBgaa`, `2688102`; the last from a glibc `rand()`
+model). Validation outside the agent: running the emulator in a bubblewrap sandbox (no network,
+read-only root, dummy `FLAG`) with those inputs prints the success banner and the flag line; a wrong
+first answer is rejected at check 1.
+
+**Live test 3 (Android, Java + JNI):** added MCP `android_audit` (apktool + JADX + native triage,
+output kept under the target's lane folder) plus `list_lane_files` / `read_text` (line ranges,
+confined to that folder). Codex on Google CTF 2019 *Flaggy Bird*: traced `f.a()` -> `Checker.a()` ->
+JNI `nativeCheck` -> native merge-sort comparison table, combined it with the Java SHA-256 gate and
+the game's 15-egg limit (2^15 candidates, exactly one hash match), AES-256-CBC-decrypted the level,
+inflated it to the 190x46 map and read the flag tiles: `CTF{Up_d0WN_TAp_TAp_TAp_tHe_b1rd_g0Es_flaG_flaG_flaG}`.
+Checked outside the agent: SHA-256 of the derived 32-byte input equals the `Checker.a` constant in
+the decompiled source.

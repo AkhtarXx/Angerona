@@ -430,6 +430,10 @@ class GhidraEngine:
                 env["GHIDRA_USER_SETTINGS_DIR"] = str(run_xdg_dir)
 
         start = time.monotonic()
+        if not timeout:
+            # No wall cap requested: run while Ghidra makes progress (output grows or CPU
+            # works) and stop only after a real stall; the whole process tree is killed.
+            return self._run_headless_progress(cmd, env, run_xdg_dir, start)
         try:
             proc = observed_run(
                 cmd,
@@ -447,6 +451,35 @@ class GhidraEngine:
             if run_xdg_dir is not None:
                 shutil.rmtree(run_xdg_dir, ignore_errors=True)
         return RunResult(proc.returncode == 0, proc.stdout, proc.stderr, proc.returncode, time.monotonic() - start)
+
+    def _run_headless_progress(self, cmd: list[str], env: dict, run_xdg_dir: Path | None,
+                               start: float) -> RunResult:
+        from ..subprocess_observability import ProgressTimeoutExpired, observed_progress_run
+
+        idle = float(env.get("ANGERONA_GHIDRA_IDLE_SECONDS") or 900)
+        logs = self.config.state_dir / "ghidra_logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        tag = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        out_path, err_path = logs / f"{tag}.out", logs / f"{tag}.err"
+        try:
+            with out_path.open("wb") as out, err_path.open("wb") as err:
+                try:
+                    proc = observed_progress_run(
+                        cmd, progress_path=out_path, idle_timeout=idle, wall_timeout=7 * 86400.0,
+                        poll_interval=1.0, cpu_is_progress=True, stdout=out, stderr=err,
+                        stdin=subprocess.DEVNULL, env=env,
+                    )
+                    rc, stalled = proc.returncode, ""
+                except ProgressTimeoutExpired as exc:
+                    rc, stalled = 124, f"\n[{exc.reason} after {exc.elapsed_seconds:.0f}s without progress]"
+            stdout = out_path.read_text(encoding="utf-8", errors="replace")
+            stderr = err_path.read_text(encoding="utf-8", errors="replace") + stalled
+        finally:
+            out_path.unlink(missing_ok=True)
+            err_path.unlink(missing_ok=True)
+            if run_xdg_dir is not None:
+                shutil.rmtree(run_xdg_dir, ignore_errors=True)
+        return RunResult(rc == 0, stdout, stderr, rc, time.monotonic() - start)
 
     def _cache_dir_for(self, key: str) -> Path:
         d = self.config.cache_dir / key
@@ -534,6 +567,15 @@ class GhidraEngine:
             tf_hash = hashlib.sha256(",".join(clean_targets).encode("utf-8")).hexdigest()[:10]
             tag = f"{tag}_tf_{tf_hash}"
         cache_file = cache_dir / f"analysis_{tag}.json"
+        # Selective mode: when every target is an address (go-summary / panic-xref output),
+        # skip Ghidra's whole-binary auto-analysis; REDump.java disassembles + creates just
+        # those functions. Name targets still need analysis (Go names come from an analyzer).
+        selective = bool(decompile and clean_targets and all(
+            re.fullmatch(r"(0x)?[0-9a-fA-F]{4,}", t) for t in clean_targets
+        ))
+        if selective:
+            tag = f"{tag}_sel"
+            cache_file = cache_dir / f"analysis_{tag}.json"
 
         if cache_file.exists() and not force:
             # The cache file is written in-place by REDump.java, not atomically:
@@ -551,6 +593,9 @@ class GhidraEngine:
                 return data
 
         project_key = f"{key}__{spec_tag}" if spec_tag else key
+        if selective:
+            # Own project so an unanalyzed import never leaks into full-analysis runs.
+            project_key = f"{project_key}__sel"
         project_name = _project_name_for(self.config.projects_dir, project_key)
         out_json = cache_dir / f"analysis_{tag}.json"
         if not decompile:
@@ -578,6 +623,8 @@ class GhidraEngine:
                 a += ["-process", binary.name, "-noanalysis"]
             else:
                 a += ["-import", str(binary)]
+                if selective:
+                    a += ["-noanalysis"]
                 if effective_processor:
                     a += ["-processor", effective_processor]
                 if effective_loader:
@@ -597,7 +644,7 @@ class GhidraEngine:
                 "-scriptPath", str(self.config.scripts_dir),
                 "-postScript", "REDump.java", str(out_json), *mode_args,
             ]
-            if timeout != 0:
+            if timeout != 0 and not selective:
                 effective_analysis_timeout = self.config.analysis_timeout
                 if timeout is not None and timeout > 0:
                     # Leave headroom for JVM startup + REDump.java decompilation
@@ -787,7 +834,7 @@ class GhidraEngine:
         return data
 
     def decompile_function_evidence(
-        self, binary: str | Path, name_or_addr: str, *, timeout: int = 180,
+        self, binary: str | Path, name_or_addr: str, *, timeout: int | None = None,
         native_authority_token: str | None = None,
         processor: str | None = None,
         loader: str | None = None,
@@ -904,7 +951,7 @@ class GhidraEngine:
         )
 
     def decompile_function(
-        self, binary: str | Path, name_or_addr: str, *, timeout: int = 180,
+        self, binary: str | Path, name_or_addr: str, *, timeout: int | None = None,
         native_authority_token: str | None = None,
         processor: str | None = None,
         loader: str | None = None,

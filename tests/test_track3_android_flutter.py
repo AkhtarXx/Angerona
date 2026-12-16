@@ -930,6 +930,8 @@ def test_run_android_audit_section31_contract_single_jadx_export_and_native_tria
     monkeypatch.setattr("src.analysis.apktool_bridge.decode_apk", fake_apktool)
     monkeypatch.setattr("src.analysis.jadx_bridge.analyze_apk", fake_jadx)
     monkeypatch.setattr("src.engines.ghidra.GhidraEngine", _FakeGhidraEngine)
+    # Native triage tries IDA first, then Ghidra: keep both off the real host tools.
+    monkeypatch.setattr("src.engines.make_engine", lambda cfg=None: _FakeGhidraEngine())
 
     export_dir = tmp_path / "clean_export"
     report = run_android_audit(
