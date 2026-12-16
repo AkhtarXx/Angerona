@@ -742,7 +742,7 @@ def _duplicate_suppressed_result(
         ok=False,
         final_text=message,
         events=events,
-        returncode=os.EX_TEMPFAIL,
+        returncode=getattr(os, "EX_TEMPFAIL", 75),
         seconds=0.0,
         raw_stdout="",
         raw_stderr=message,
@@ -770,7 +770,7 @@ def _resumed_retry_budget_exhausted_result(
     message = "[agent-error rc=75] transient retry budget exhausted after process crash"
     return AgentResult(
         ok=False, final_text=message, events=events,
-        returncode=os.EX_TEMPFAIL, seconds=0.0,
+        returncode=getattr(os, "EX_TEMPFAIL", 75), seconds=0.0,
         raw_stdout="", raw_stderr=message,
     )
 

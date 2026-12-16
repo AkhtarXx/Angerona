@@ -3847,6 +3847,7 @@ def _apply_ai_profile_to_agents(ns) -> str | None:
         return (f"profile {profile.name!r} is {profile.kind}: agents need a tool-using harness, so use a "
                 "claude-cli or codex-cli profile here (API profiles work with `reconstruct --ai-profile`)")
     agent = "claude" if profile.kind == "claude-cli" else "codex"
+    os.environ["ANGERONA_PINNED_AGENT"] = agent
     ns.agent = [agent] if isinstance(getattr(ns, "agent", None), list) else agent
     if profile.model and hasattr(ns, "model"):
         ns.model = profile.model

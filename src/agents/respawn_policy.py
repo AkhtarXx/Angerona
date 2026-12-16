@@ -323,7 +323,7 @@ def classify_agent_failure(
         events=events,
         stderr=trusted_stderr,
     )
-    if transient is not None or result.returncode in {124, os.EX_TEMPFAIL}:
+    if transient is not None or result.returncode in {124, getattr(os, "EX_TEMPFAIL", 75)}:
         reason = transient.category if transient is not None else "temporary_exit"
         return _failure(
             "provider_transient_exhausted", stage, "reroute", result=result,
