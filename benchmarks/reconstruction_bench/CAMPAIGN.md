@@ -89,6 +89,17 @@ per call-graph wave, GCC 13.3.0 `-std=gnu11 -O2` strict link, sandboxed re-execu
 | Target | Raw Ghidra | Raw IDA | Angerona | Functions | Wall | Model calls / est. cost |
 | --- | --- | --- | --- | --- | --- | --- |
 | `rev` (util-linux, bsdextrautils) | strict link failed, 0/3 | strict link failed, 0/3 | **strict link passed, 3/3 matched** | 5/5 structurally verified | 104 min | 16 / $7.81 |
+| `basename` (coreutils), DeepSeek V4.1 Flash max | strict link failed, 0/3 | strict link failed, 0/3 | **strict link passed, 3/3 matched** | 14/14 reconstructed | multi-session* | n/a* |
+| `basename` (coreutils), GLM-5.3 max, serial | strict link failed, 0/3 | strict link failed, 0/3 | **strict link passed, 3/3 matched** | 14/14 reconstructed | multi-session* | n/a* |
+
+\* Interrupted by a WSL restart and resumed from the reconstruction journal, so wall time and
+cost are not comparable. `basename` first failed to link: Ghidra names PIE data at
+`0x100000 + vaddr`, so global recovery matched nothing. Fixed by detecting the decompiler load
+bias, defining referenced `.rodata` objects from the binary, filling `PTR_DAT_*` slots from
+`R_*_RELATIVE` relocations, keeping the model's type with the binary's initial bytes when the
+two disagree, and aliasing globals the model renamed (`exit_failure`) to the object they
+replaced. One symbol (`program_name`) had no mapping and was zero-initialised; the held-out
+suite still matched because `main` sets it before use.
 
 This is one development target, not a claim: the held-out study, the remaining pilot
 targets and an independent evaluator are still required (see the preregistration above).
