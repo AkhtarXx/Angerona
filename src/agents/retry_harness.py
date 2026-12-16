@@ -38,6 +38,7 @@ _DENY_RE = re.compile(
     r"permission denied|billing|insufficient[_ -]?(?:credit|fund|quota)|"
     r"quota[_ -]?(?:exceeded|exhausted|limit[_ -]?(?:reached|exceeded))|"
     r"usage[_ -]?(?:exhausted|limit[_ -]?(?:reached|exceeded))|"
+    r"(?:hit|reached|exceeded) your (?:usage|rate|spend(?:ing)?) limit|"
     r"(?:monthly[_ -]?)?spend[_ -]?limit[_ -]?(?:reached|exceeded)|"
     r"credits?[_ -]?(?:exhausted|insufficient)|balance[_ -]?too[_ -]?low|"
     r"credit[_ -]?balance[_ -]?(?:too[_ -]?low|exhausted|insufficient)|"

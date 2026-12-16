@@ -4979,7 +4979,12 @@ class CodexAgent:
         if text is None or not text.strip():
             text = ""
             if rc != 0:
-                text = f"[agent-error rc={rc}] no model output produced"
+                # A fixed label only: provider text never reaches model context.
+                from .retry_harness import _DENY_RE
+
+                refused = _DENY_RE.search("\n".join(stdout_parts[-50:] + stderr_parts[-50:]))
+                text = (f"[agent-error rc={rc}] provider refused the request (quota, auth or limit); "
+                        "no model output produced" if refused else f"[agent-error rc={rc}] no model output produced")
         raw_stdout = "\n".join(stdout_parts)[-DEFAULT_AGENT_CAPTURE_CHARS:]
         raw_stderr = "\n".join(stderr_parts)[-DEFAULT_AGENT_CAPTURE_CHARS:]
         if retry_ledger is not None:
