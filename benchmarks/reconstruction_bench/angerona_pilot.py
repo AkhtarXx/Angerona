@@ -32,15 +32,6 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _count_journal_lines(path: Path) -> int:
-    """Entry count of a journal file (0 on any read error)."""
-    try:
-        with path.open("rb") as fh:
-            return sum(1 for line in fh if line.strip())
-    except OSError:
-        return 0
-
-
 def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_seconds: float | None,
         parallel: int = 4, resume: bool = False,
         max_rounds: int, only: list[str] | None) -> dict:
@@ -77,14 +68,37 @@ def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_
             )
         if any(json.dumps(d, sort_keys=True) == json.dumps(c, sort_keys=True) for d in dev for c in cases):
             raise RuntimeError(f"{name}: a dev input leaks into the evaluation suite")
-        # Resume from the most complete earlier journal of this case (journal
-        # survives crashes/restarts). "Most complete" wins over "newest" so a
-        # crash right after workspace creation cannot shadow a fuller journal.
-        prior = sorted(
-            (pilot / name / "angerona").glob("*/raw/_reconstruct_stage/journal.jsonl"),
-            key=lambda p: (_count_journal_lines(p), p.stat().st_mtime),
-        ) if resume else []
-        resume_from = str(prior[-1].parents[2]) if prior else None
+        # Resume from the union of every journal of this case. Journal
+        # entries are content-addressed (key = content hash), so the merge is
+        # a lossless union: work committed in ANY earlier session — including
+        # a session that itself resumed from an older journal — is kept, and
+        # no run ever redoes functions a crashed session already finished.
+        # (Picking a single "newest" or "fullest" journal each lose real work
+        # in one crash scenario or the other.)
+        if resume:
+            journals = sorted(
+                (pilot / name / "angerona").glob("*/raw/_reconstruct_stage/journal.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            resume_from = None
+            if journals:
+                target_stage = journals[-1].parent
+                seen: set[str] = set()
+                merged = bytearray()
+                for jp in journals:
+                    for raw in jp.read_bytes().splitlines(keepends=True):
+                        if not raw.strip():
+                            continue
+                        try:
+                            key = str(json.loads(raw).get("key"))
+                        except ValueError:
+                            continue  # torn last line from a killed run
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        merged.extend(raw if raw.endswith(b"\n") else raw + b"\n")
+                target_stage.joinpath("journal.jsonl").write_bytes(bytes(merged))
+                resume_from = str(journals[-1].parents[2])
         client = build_chat_provider(profile)
         rcfg = ReconstructConfig(
             engine="ghidra", primary_model=profile.model or profile.kind,
