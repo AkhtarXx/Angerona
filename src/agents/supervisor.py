@@ -121,6 +121,7 @@ _PLAN_RE = re.compile(r"```plan\s*(\{.*?\})\s*```", re.DOTALL)
 _SAFE_PLAN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SAFE_PLAN_TITLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.,:()/&+@#-]{0,159}")
 _SAFE_PLAN_FUNCTION = re.compile(r"[A-Za-z0-9_.$:@<>+\-/]{1,160}")
+_PLAN_FUNCTION_WITH_ADDR = re.compile(r"\s*([A-Za-z0-9_.$:<>+\-/]{1,160})\s+@\s+0x[0-9A-Fa-f]{1,16}\s*")
 _RESPAWN_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 ATTEMPT_LINEAGE_POLICY_VERSION = 2
 _MAX_ATTEMPT_HISTORY = 4096
@@ -230,6 +231,12 @@ def parse_plan(text: str) -> dict:
                 )
             clean_worker[field] = value
         functions = worker.get("functions", [])
+        if isinstance(functions, list):
+            # Models often copy the index format "name @ 0xADDR"; keep the name, then validate strictly.
+            functions = [
+                m.group(1) if isinstance(item, str) and (m := _PLAN_FUNCTION_WITH_ADDR.fullmatch(item)) else item
+                for item in functions
+            ]
         depends_on = worker.get("depends_on", [])
         if (
             not isinstance(functions, list)
@@ -495,6 +502,19 @@ def project_active_worker_outcomes(
 
 
 class SupervisorLoop:
+
+    def _record_worker_traceback(self, worker_id: str, exc: BaseException) -> None:
+        """Keep the full stack of a failed worker for operators (progress.md shows one line)."""
+        try:
+            import traceback
+
+            out = self.ws.raw_dir / "worker_failures"
+            out.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(worker_id))[:40]
+            (out / f"{safe}.txt").write_text(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)), encoding="utf-8")
+        except Exception:  # noqa: BLE001  diagnostics must never mask the failure
+            pass
     def __init__(
         self,
         *,
@@ -2066,6 +2086,7 @@ class SupervisorLoop:
                         raise RuntimeError("converged worker retained a failure record")
                 except Exception as exc:  # noqa: BLE001
                     self.ws.log("worker", f"{s.id} FAILED: {exc}")
+                    self._record_worker_traceback(s.id, exc)
                     failure = classify_worker_exception(
                         exc, source_agent=s.agent or self.worker_analyst
                     )
@@ -2860,6 +2881,9 @@ class SupervisorLoop:
 
     def _candidate_budget(self, specs: list[WorkerSpec]) -> dict[str, int]:
         """U6: distribute a GLOBAL K-candidate budget by difficulty."""
+        if os.name == "nt":
+            # K>1 candidates need the Linux bubblewrap sandbox; Windows runs one candidate each.
+            return {s.id: 1 for s in specs}
         from .spawn_plan import global_candidate_budget
         try:
             return global_candidate_budget(
@@ -2968,6 +2992,7 @@ class SupervisorLoop:
                                 raise RuntimeError("converged worker retained a failure record")
                         except Exception as exc:  # noqa: BLE001
                             self.ws.log("worker", f"{s.id} FAILED: {exc}")
+                            self._record_worker_traceback(s.id, exc)
                             failure = classify_worker_exception(
                                 exc, source_agent=s.agent or self.worker_analyst
                             )

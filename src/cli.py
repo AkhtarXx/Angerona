@@ -2537,13 +2537,14 @@ def _cmd_run(ns) -> int:
         reviewer, note = pick_reviewer(ns.agent, None, allow_shell=True)
     if note:
         print(f"[angerona] {note}", file=sys.stderr)
-    if os.name == "nt" and not getattr(ns, "resume_workspace", None):
-        # The agent runtime fences workers with Linux-only primitives (pass_fds, prctl,
-        # AF_UNIX); fail after cheap input checks, before the long export.
-        print("error: `run` requires a Linux runtime for its agent sandbox; run it under WSL "
-              "or on Linux (deterministic commands like analyze, reconstruct and android-audit "
-              "work on Windows)", file=sys.stderr)
+    if os.name == "nt" and int(getattr(ns, "k_candidates", 1) or 1) > 1:
+        # K-candidate isolation hands sealed fds and a bubblewrap sandbox to each candidate.
+        print("error: --k-candidates > 1 needs Linux with bubblewrap; on Windows use the default "
+              "(1), or run under WSL", file=sys.stderr)
         return 2
+    if os.name == "nt":
+        print("[angerona] Windows: agents run without a filesystem/network sandbox (no bubblewrap); "
+              "their process tree is confined to a kill-on-close Job Object", file=sys.stderr)
     orch = Orchestrator(load_config(engine))
     try:
         res = orch.swarm_run(
@@ -3611,6 +3612,13 @@ def _cmd_hardened_triage(ns) -> int:
             payload[key] = func()
         except Exception as exc:  # noqa: BLE001 — triage must survive malformed inputs
             payload[key] = {"error": f"{type(exc).__name__}: {exc}"}
+    try:
+        from .analysis.va_read import import_gate
+
+        packing = payload.get("packing") if isinstance(payload.get("packing"), dict) else {}
+        payload["import_gate"] = import_gate(Path(bp).read_bytes(), packed=bool(packing.get("is_packed")))
+    except Exception as exc:  # noqa: BLE001
+        payload["import_gate"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     profile = payload["build_profile"]
     payload["reconstruction"] = {
         "c_applicable": profile.get("language") in {"c", "cpp"},

@@ -61,6 +61,11 @@ def _run_label(binary: str) -> str:
 
 
 def _run_dir_name(binary: str) -> str:
+    if os.name == "nt":
+        # Runs nest workers and audit-state files several levels deep; keep each level short
+        # so paths stay under Windows' 260-character limit (LongPathsEnabled is usually off).
+        ts = _dt.datetime.now().strftime("%m%d-%H%M%S")
+        return f"{ts}__{_run_label(binary)[:12]}-{uuid.uuid4().hex[:8]}"
     ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     return f"{ts}__{_run_label(binary)}-{uuid.uuid4().hex[:8]}"
 

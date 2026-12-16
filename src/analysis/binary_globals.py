@@ -38,6 +38,7 @@ _LIBC_RUNTIME_GLOBALS = frozenset({
 })
 
 _DAT_REF_RE = re.compile(r"\bDAT_([0-9a-fA-F]{6,16})\b")
+_PTR_REF_RE = re.compile(r"\bPTR_DAT_([0-9a-fA-F]{6,16})\b")
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 
 # Map imported/referenced POSIX & libc symbols to required standard/system headers
@@ -303,6 +304,7 @@ def recover_binary_globals(
     sections_info: list[dict[str, Any]] = []
     named_objects: dict[int, tuple[str, int]] = {}  # addr -> (name, size)
     all_sym_addrs: list[int] = []
+    relative_relocs: dict[int, int] = {}
 
     try:
         with bp.open("rb") as fh:
@@ -329,6 +331,13 @@ def recover_binary_globals(
                         "data": raw,
                     })
 
+            # RELATIVE relocations: where a PIE stores a pointer, the target is the addend.
+            for sec in elf.iter_sections():
+                if sec["sh_type"] == "SHT_RELA":
+                    for rel in sec.iter_relocations():
+                        if rel["r_info_type"] in (8, 1027, 23):  # x86_64/i386, AArch64, ARM RELATIVE
+                            relative_relocs[int(rel["r_offset"])] = int(rel["r_addend"])
+
             for tbl_name in (".dynsym", ".symtab"):
                 tbl = elf.get_section_by_name(tbl_name)
                 if tbl is None:
@@ -354,11 +363,21 @@ def recover_binary_globals(
     if not sections_info:
         return RecoveredGlobalsResult()
 
-    def _find_sec(va: int) -> dict[str, Any] | None:
+    def _find_sec_raw(va: int) -> dict[str, Any] | None:
         for s in sections_info:
             if s["va"] <= va < s["va"] + s["size"]:
                 return s
         return None
+
+    # Decompiler names carry the decompiler's image base: Ghidra loads PIE/ET_DYN at 0x100000,
+    # so DAT_001060bd lives at file vaddr 0x60bd. Pick the bias that maps the most references.
+    load_bias = max(
+        (0, 0x100000, 0x10000, 0x400000, 0x8048000),
+        key=lambda bias: sum(1 for a in dat_refs_by_addr if a >= bias and _find_sec_raw(a - bias)),
+    )
+    # Work in file virtual addresses from here on; the DAT_* names stay as the decompiler wrote them.
+    dat_refs_by_addr = {a - load_bias: tok for a, tok in dat_refs_by_addr.items() if a >= load_bias}
+    _find_sec = _find_sec_raw
 
     # Gather all candidate addresses (both named STT_OBJECTs and referenced DAT_* globals)
     candidate_addrs: set[int] = set(named_objects.keys())
@@ -597,6 +616,60 @@ def recover_binary_globals(
                 value_preview=preview,
             )
         )
+
+    # .rodata DAT_* the code names as symbols need real bytes, not only prompt hints.
+    by_addr = {g.address: g for g in recovered}
+    rodata_bounds = sorted(set(all_sym_addrs) | set(dat_refs_by_addr))
+
+    def _rodata_global(va: int, name: str) -> RecoveredGlobal | None:
+        sec = _find_sec(va)
+        if sec is None or sec["name"] != ".rodata" or name in used_names:
+            return None
+        off = va - sec["va"]
+        cstr = _extract_c_string_from_bytes(sec["data"], off, max_len=4096)
+        if cstr is not None:
+            size = len(cstr.encode("latin-1", "replace")) + 1
+        else:
+            nxt = [a for a in rodata_bounds if a > va]
+            size = max(1, min((nxt[0] - va) if nxt else 64, 256, sec["va"] + sec["size"] - va))
+        data = sec["data"][off:off + size]
+        used_names.add(name)
+        return RecoveredGlobal(
+            c_name=name, ghidra_alias="", address=va, section=".rodata", size=len(data),
+            c_type="const unsigned char", array_len=len(data),
+            extern_decl=f"extern const unsigned char {name}[];",
+            definition_c=(f"/* {name} @ {hex(va)} (.rodata, {len(data)} bytes, preview={_printable_preview(data)}) */\n"
+                          f"const unsigned char {name}[{len(data)}] = {_c_byte_array_init(data)};"),
+            value_preview=_printable_preview(data),
+        )
+
+    for va, dat_tok in sorted(dat_refs_by_addr.items()):
+        if va not in by_addr:
+            g = _rodata_global(va, dat_tok)
+            if g is not None:
+                recovered.append(g)
+                by_addr[va] = g
+
+    # PTR_DAT_*: a pointer slot filled by a RELATIVE relocation -> point at the recovered target.
+    for m in sorted(set(_PTR_REF_RE.findall(all_decomp))):
+        slot = int(m, 16) - load_bias
+        target = relative_relocs.get(slot)
+        name = f"PTR_DAT_{m}"
+        if target is None or name in used_names:
+            continue
+        tgt = by_addr.get(target) or _rodata_global(target, f"DAT_{target + load_bias:08x}")
+        if tgt is None:
+            continue
+        if tgt.address not in by_addr:
+            recovered.append(tgt)
+            by_addr[tgt.address] = tgt
+        used_names.add(name)
+        recovered.append(RecoveredGlobal(
+            c_name=name, ghidra_alias="", address=slot, section=".data", size=ptr_size,
+            c_type="void *", array_len=None, extern_decl=f"extern void *{name};",
+            definition_c=f"void *{name} = (void *)&{tgt.c_name};  /* RELATIVE reloc -> {hex(target)} */",
+            value_preview=f"&{tgt.c_name}",
+        ))
 
     # Render extern header declarations + globals.c + LLM prompt summary
     hdr_lines: list[str] = []

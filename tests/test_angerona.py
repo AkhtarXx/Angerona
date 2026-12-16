@@ -575,11 +575,12 @@ def test_run_label_readable():
     assert _run_label("/x/extracted/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.bin") == "deadbeefde"
     # dir name uses a microsecond timestamp plus a random suffix so concurrent
     # runs cannot collide; timestamp remains first for chronological sort.
+    import os
     import re
-    assert re.fullmatch(
-        r"\d{8}-\d{6}-\d{6}__crackme-[0-9a-f]{8}",
-        _run_dir_name("/x/samples/crackme"),
-    )
+    # Windows keeps each level short (MAX_PATH); the random suffix still prevents collisions.
+    pattern = r"\d{4}-\d{6}__crackme-[0-9a-f]{8}" if os.name == "nt" else r"\d{8}-\d{6}-\d{6}__crackme-[0-9a-f]{8}"
+    assert re.fullmatch(pattern, _run_dir_name("/x/samples/crackme"))
+    assert _run_dir_name("/x/samples/crackme") != _run_dir_name("/x/samples/crackme")
 
 
 def test_convergence_loop_iterates_until_satisfied(tmp_path):

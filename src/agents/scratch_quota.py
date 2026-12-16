@@ -351,6 +351,8 @@ def bounded_tree_usage(
 ) -> TreeUsage:
     """Measure and content-bind a regular-file tree without following links."""
 
+    if os.name == "nt":
+        return _bounded_tree_usage_by_path(Path(root).expanduser().absolute(), excluded_paths)
     flags = (
         os.O_RDONLY
         | os.O_DIRECTORY
@@ -445,6 +447,56 @@ def bounded_tree_usage(
         bytes=counters["bytes"],
         allocated_bytes=counters["allocated"],
         manifest_sha256=manifest.hexdigest(),
+    )
+
+
+def _bounded_tree_usage_by_path(root: Path, excluded_paths: tuple[str, ...]) -> TreeUsage:
+    """Windows form of bounded_tree_usage: same bounds and manifest, walked by path.
+
+    Windows has no directory fds (O_DIRECTORY / dir_fd); links and reparse points are
+    rejected instead of followed.
+    """
+    counters = {"files": 0, "directories": 0, "bytes": 0, "allocated": 0}
+    manifest = hashlib.sha256()
+    excluded = frozenset(_validated_relative(path) for path in excluded_paths)
+
+    def visit(directory: Path, relative: PurePosixPath) -> None:
+        counters["directories"] += 1
+        if counters["directories"] > SEED_MAX_DIRECTORIES:
+            raise ScratchQuotaError("candidate seed exceeds directory bounds")
+        _manifest_record(manifest, b"D", relative)
+        names = sorted(entry.name for entry in os.scandir(directory))
+        if len(names) > SEED_MAX_FILES + SEED_MAX_DIRECTORIES - counters["files"] - counters["directories"]:
+            raise ScratchQuotaError("candidate seed exceeds entry bounds")
+        for name in names:
+            child_relative = relative / name
+            if _is_excluded_seed_path(child_relative, excluded):
+                continue
+            child = directory / name
+            info = os.lstat(child)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                raise ScratchQuotaError("candidate seed contains an unsafe entry")
+            if stat.S_ISDIR(info.st_mode):
+                visit(child, child_relative)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ScratchQuotaError("candidate seed contains an unsafe entry")
+            counters["files"] += 1
+            counters["bytes"] += int(info.st_size)
+            counters["allocated"] += ((int(info.st_size) + 4095) // 4096) * 4096
+            if counters["files"] > SEED_MAX_FILES:
+                raise ScratchQuotaError("candidate seed exceeds file bounds")
+            if counters["bytes"] > SEED_MAX_BYTES:
+                raise ScratchQuotaError("candidate seed exceeds byte bounds")
+            data = child.read_bytes()
+            if len(data) != info.st_size:
+                raise ScratchQuotaError("candidate seed changed during measurement")
+            _manifest_record(manifest, b"F", child_relative, len(data), hashlib.sha256(data).digest())
+
+    visit(root, PurePosixPath("."))
+    return TreeUsage(
+        files=counters["files"], directories=counters["directories"], bytes=counters["bytes"],
+        allocated_bytes=counters["allocated"], manifest_sha256=manifest.hexdigest(),
     )
 
 

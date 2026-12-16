@@ -161,7 +161,9 @@ def _cli(name: str) -> str:
     found = shutil.which(name)
     if not found:
         raise RuntimeError(f"`{name}` CLI not found on PATH; install it and log in first")
-    return found
+    from .runtime import _windows_native_argv
+
+    return _windows_native_argv([found])[0]  # native .exe on Windows: no cmd.exe argument parsing
 
 
 @dataclass

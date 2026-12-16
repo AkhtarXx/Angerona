@@ -362,6 +362,28 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# Z3, angr and Unicorn are not safe to drive from several threads at once (a parallel gzip run
+# segfaulted). Function waves stay parallel for the slow model calls; these native-library
+# passes run one at a time.
+_NATIVE_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    def wrapper(*args, **kwargs):
+        with _NATIVE_LOCK:
+            return fn(*args, **kwargs)
+
+    wrapper.__name__ = getattr(fn, "__name__", "serialized")
+    wrapper.__wrapped__ = fn
+    return wrapper
+
+
+prune_opaque_predicates = _serialized(prune_opaque_predicates)
+run_cf_mba_simplification = _serialized(run_cf_mba_simplification)
+discover_symbolic_seeds = _serialized(discover_symbolic_seeds)
+verify_function_behavior = _serialized(verify_function_behavior)
+insitu_breakpoint_trace_diff = _serialized(insitu_breakpoint_trace_diff)
+
 _JOURNAL_NAME = "journal.jsonl"
 _FUNCTION_FIELDS = {f.name for f in fields(ReconstructedFunction)}
 
@@ -1261,6 +1283,138 @@ def _synthesize_link_stubs(stderr: str, stage_dir: Path) -> Path | None:
     stub_path = stage_dir / "link_stubs.c"
     stub_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return stub_path
+
+
+_UNDEFINED_REF = re.compile(r"undefined reference to [`'\u2018]([A-Za-z_][A-Za-z0-9_]*)[`'\u2019]")
+_DATA_TOKEN = re.compile(r"\b(?:PTR_)?DAT_[0-9a-fA-F]{6,16}\b")
+
+
+def _repair_undefined_globals(
+    stderr: str,
+    project_dir: Path,
+    reconstructed: list["ReconstructedFunction"],
+    original_decomp: dict[str, str],
+    globals_res: Any,
+) -> list[dict[str, str]]:
+    """Resolve globals the model renamed (DAT_00108020 -> exit_failure) without defining them.
+
+    For each undefined symbol with an ``extern`` declaration: the data tokens that vanished
+    from every function that now uses the new name point at the original global. One
+    recovered candidate -> alias it with #define. Otherwise define it zero-initialised and
+    say so (the behaviour check then decides whether that was good enough).
+    """
+    header = project_dir / "include" / "reconstructed_types.h"
+    if not header.is_file():
+        return []
+    header_text = header.read_text(encoding="utf-8", errors="replace")
+    alias_to_c = {}
+    for g in getattr(globals_res, "globals_list", []) or []:
+        alias_to_c[g.c_name] = g.c_name
+        if g.ghidra_alias:
+            alias_to_c[g.ghidra_alias] = g.c_name
+    repairs: list[dict[str, str]] = []
+    defines: list[str] = []
+    definitions: list[str] = []
+    # Models also declare globals inside function files; search the header first, then sources.
+    decl_texts = [header_text] + [
+        p.read_text(encoding="utf-8", errors="replace") for p in sorted((project_dir / "src").glob("*.c"))
+    ]
+    for name in sorted(set(_UNDEFINED_REF.findall(stderr))):
+        decl = None
+        for text in decl_texts:
+            decl = re.search(rf"(?m)^\s*extern\s+([^;{{}}()]*?)\b{re.escape(name)}\b\s*(\[[^\]]*\])?\s*;", text)
+            if decl is not None:
+                break
+        if decl is None:
+            continue
+        candidates: set[str] | None = None
+        for rec in reconstructed:
+            if not re.search(rf"\b{re.escape(name)}\b", rec.code or ""):
+                continue
+            vanished = set(_DATA_TOKEN.findall(original_decomp.get(rec.original_name, ""))) - set(
+                _DATA_TOKEN.findall(rec.code or ""))
+            mapped = {alias_to_c[t] for t in vanished if t in alias_to_c}
+            candidates = mapped if candidates is None else candidates & mapped
+        if candidates and len(candidates) == 1:
+            target = next(iter(candidates))
+            defines.append(f"#define {name} {target}  /* link repair: renamed binary global */")
+            repairs.append({"symbol": name, "resolution": f"alias of {target}"})
+        else:
+            ctype, dims = decl.group(1).strip(), (decl.group(2) or "")
+            dims = "[1]" if dims.replace(" ", "") == "[]" else dims
+            sep = "" if ctype.endswith("*") else " "
+            definitions.append(f"{ctype}{sep}{name}{dims};  /* link repair: no binary mapping, zero-initialised */")
+            repairs.append({"symbol": name, "resolution": "synthesized zero-initialised definition"})
+    if defines:
+        header.write_text(header_text.rstrip() + "\n\n/* Angerona link repair */\n" + "\n".join(defines) + "\n",
+                          encoding="utf-8")
+    if definitions:
+        globals_c = project_dir / "src" / "globals.c"
+        prefix = globals_c.read_text(encoding="utf-8") if globals_c.is_file() else '#include "reconstructed_types.h"\n'
+        globals_c.write_text(prefix.rstrip() + "\n\n/* Angerona link repair */\n" + "\n".join(definitions) + "\n",
+                             encoding="utf-8")
+    return repairs
+
+
+_CONFLICTING = re.compile(r"conflicting types for [`'\u2018]([A-Za-z_][A-Za-z0-9_]*)[`'\u2019]")
+
+
+def _reconcile_global_types(stderr: str, project_dir: Path, binary: Path, globals_res: Any) -> list[dict[str, str]]:
+    """Recovered globals the model typed differently (char * vs int32_t, struct vs bytes).
+
+    Keep the model's type (it knows what the object means) and the binary's initial value:
+    drop our extern, define storage with the model's type, and copy the original bytes in a
+    constructor. A model definition (not just a declaration) wins outright.
+    """
+    names = set(_CONFLICTING.findall(stderr))
+    by_name = {g.c_name: g for g in (getattr(globals_res, "globals_list", []) or []) if g.c_name in names}
+    if not by_name:
+        return []
+    header = project_dir / "include" / "reconstructed_types.h"
+    globals_c = project_dir / "src" / "globals.c"
+    header_text = header.read_text(encoding="utf-8", errors="replace")
+    gtext = globals_c.read_text(encoding="utf-8", errors="replace") if globals_c.is_file() else ""
+    sources = {p: p.read_text(encoding="utf-8", errors="replace") for p in sorted((project_dir / "src").glob("*.c"))
+               if p != globals_c}
+    data = binary.read_bytes()
+    from .va_read import read_va
+
+    repairs, ctors = [], []
+    for name, g in sorted(by_name.items()):
+        # The model may have used the decompiler alias (DAT_...), which #define maps to name.
+        spelled = "|".join(re.escape(n) for n in {name, getattr(g, "ghidra_alias", "") or name})
+        decl_re = re.compile(rf"(?m)^[ \t]*(extern[ \t]+)?([A-Za-z_][^;=(){{}}\n]*?)[ \t]*\b(?:{spelled})\b[ \t]*(\[[^\]\n]*\])?[ \t]*(=|;)")
+        model = None
+        for text in [header_text.replace(g.extern_decl, ""), *sources.values()]:
+            m = decl_re.search(text)
+            if m:
+                model = m
+                break
+        if model is None:
+            continue
+        header_text = header_text.replace(g.extern_decl + "\n", "").replace(g.extern_decl, "")
+        gtext = gtext.replace(g.definition_c, "")
+        if not model.group(1) and model.group(4) == "=" or (not model.group(1) and any(decl_re.search(t) for t in sources.values())):
+            repairs.append({"symbol": name, "resolution": "model definition kept"})
+            continue
+        ctype, dims = model.group(2).strip(), (model.group(3) or "")
+        dims = f"[{g.size}]" if dims.replace(" ", "") == "[]" else dims
+        sep = "" if ctype.endswith("*") else " "
+        gtext += f"\n{ctype}{sep}{name}{dims};  /* type from reconstruction, bytes from binary @ {hex(g.address)} */\n"
+        try:
+            raw = read_va(data, g.address, g.size) if g.size and g.section != ".bss" else b""
+        except ValueError:
+            raw = b""
+        if raw.strip(b"\0"):
+            ctors.append(f"    {{ static const unsigned char b[] = {{{', '.join(str(x) for x in raw)}}};\n"
+                         f"      memcpy((void *)&{name}, b, sizeof b < sizeof {name} ? sizeof b : sizeof {name}); }}")
+        repairs.append({"symbol": name, "resolution": f"retyped to model type {ctype}{dims}"})
+    if ctors:
+        gtext += ("\n#include <string.h>\n__attribute__((constructor)) static void angerona_init_globals(void)\n{\n"
+                  + "\n".join(ctors) + "\n}\n")
+    header.write_text(header_text, encoding="utf-8")
+    globals_c.write_text(gtext if gtext.strip() else '#include "reconstructed_types.h"\n', encoding="utf-8")
+    return repairs
 
 
 def _assemble_and_write_project(
@@ -2659,6 +2813,7 @@ def reconstruct_binary(
     # Step 6: Full whole-project compilation + whole-binary StructDiff + whole-program CLI behavioral test!
     rebuilt_bin = project_dir / "build" / f"{_sanitize_c_ident(bp.stem, 'rebuilt')}_rebuilt"
     has_main_fn = any(f.is_main for f in reconstructed)
+    link_repair_log: list[dict[str, str]] = []
     whole_cand = BuildCandidate(
         compiler=win_cc,
         flags=tuple(win_flags),
@@ -2682,6 +2837,41 @@ def reconstruct_binary(
             tolerant_link=False,
             auto_main=False,
         )
+        if not whole_outcome.ok:
+            # Operators need the linker's words; the report only had a status before.
+            (project_dir / "build").mkdir(parents=True, exist_ok=True)
+            (project_dir / "build" / "link_errors.txt").write_text(whole_outcome.stderr or "", encoding="utf-8")
+            globals_path = project_dir / "src" / "globals.c"
+
+            def _rebuild():
+                nonlocal written_sources
+                if globals_path.is_file() and globals_path not in written_sources:
+                    written_sources = [*written_sources, globals_path]
+                return compile_with_candidate(
+                    written_sources, rebuilt_bin, whole_cand,
+                    include_dirs=[project_dir / "include"], tolerant_link=False, auto_main=False,
+                )
+
+            # 1) recovered globals the model typed differently, 2) globals the model renamed.
+            link_repairs = _reconcile_global_types(whole_outcome.stderr or "", project_dir, bp, globals_res)
+            if link_repairs:
+                whole_outcome = _rebuild()
+            if not whole_outcome.ok:
+                renamed = _repair_undefined_globals(
+                    whole_outcome.stderr or "", project_dir, reconstructed,
+                    {str(f.get("name") or ""): str(f.get("decompiled") or "") for f in ordered_funcs},
+                    globals_res,
+                )
+                if renamed:
+                    link_repairs += renamed
+                    whole_outcome = _rebuild()
+            if link_repairs:
+                ws.log("reconstruct", f"Link repair: {link_repairs}")
+                link_repair_log = link_repairs
+            if not whole_outcome.ok:
+                (project_dir / "build" / "link_errors.txt").write_text(whole_outcome.stderr or "", encoding="utf-8")
+            else:
+                (project_dir / "build" / "link_errors.txt").unlink(missing_ok=True)  # repaired: no stale errors
         whole_build_status = "strict_link_passed" if whole_outcome.ok else "strict_link_failed"
     else:
         whole_outcome = CompileOutcome(
@@ -2927,6 +3117,7 @@ def reconstruct_binary(
         "behavior_pass_rate": round(behav_pass / len(behav_eval), 4) if behav_eval else 0.0,
         "whole_project_compiled": whole_outcome.ok,
         "whole_build_status": whole_build_status,
+        "link_repairs": link_repair_log,
         "whole_program_behavior_equivalent": bool(whole_cli_behav.get("equivalent")),
         "badges": dict(sorted(badge_counts.items())),
         "total_security_notes": sum(len(f.security_notes) for f in reconstructed),
