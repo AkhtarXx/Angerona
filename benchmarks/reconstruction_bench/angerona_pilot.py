@@ -85,20 +85,40 @@ def run(pilot: Path, profile_name: str, *, max_cost_usd: float | None, max_wall_
                 target_stage = journals[-1].parent
                 seen: set[str] = set()
                 merged = bytearray()
+                pruned = 0
                 for jp in journals:
                     for raw in jp.read_bytes().splitlines(keepends=True):
                         if not raw.strip():
                             continue
                         try:
-                            key = str(json.loads(raw).get("key"))
+                            record = json.loads(raw)
                         except ValueError:
                             continue  # torn last line from a killed run
+                        key = str(record.get("key"))
                         if not key or key in seen:
+                            continue
+                        # Drop compile-failure DRAFTs (e.g. produced while the
+                        # shared header was broken): they carry no verified
+                        # content — d_score ~0, behavioral never run — and
+                        # replaying them would freeze those functions as
+                        # failed forever. Genuinely attempted drafts (real
+                        # model output, behavior evaluated or d_score
+                        # substantial) are kept.
+                        r = record.get("record") or {}
+                        if (
+                            r.get("trust_badge") == "DRAFT"
+                            and not r.get("compiled")
+                            and (r.get("behavioral_status") == "not_run")
+                            and float(r.get("d_score") or 0.0) < 0.1
+                        ):
+                            pruned += 1
                             continue
                         seen.add(key)
                         merged.extend(raw if raw.endswith(b"\n") else raw + b"\n")
                 target_stage.joinpath("journal.jsonl").write_bytes(bytes(merged))
                 resume_from = str(journals[-1].parents[2])
+                print(f"{name}: resume journal merged ({len(seen)} entries, "
+                      f"{pruned} compile-failure drafts dropped)", flush=True)
         client = build_chat_provider(profile)
         rcfg = ReconstructConfig(
             engine="ghidra", primary_model=profile.model or profile.kind,
